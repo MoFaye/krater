@@ -8,11 +8,14 @@ CONFIG="$REPO/krater/config.json"
 DEVICE=-1
 ARCH="gfx1100"
 
+EXTRA_ARGS=()
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config) CONFIG="$2"; shift 2 ;;
         --device) DEVICE="$2"; shift 2 ;;
         --arch)   ARCH="$2"; shift 2 ;;
+        --)       shift; EXTRA_ARGS+=("$@"); break ;;
         -h|--help)
             sed -n '2,3p' "$0" | sed 's/^# *//'
             exit 0 ;;
@@ -59,4 +62,4 @@ fi
 export HIP_VISIBLE_DEVICES="$DEVICE"
 cd "$REPO"
 echo "Krater on HIP device $DEVICE ($ARCH). Models load on their first request."
-exec "$EXE" serve --config "$CONFIG" --python "$PYTHON_BIN"
+exec "$EXE" serve --config "$CONFIG" --python "$PYTHON_BIN" "${EXTRA_ARGS[@]}"
