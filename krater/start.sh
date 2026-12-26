@@ -60,6 +60,8 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 export HIP_VISIBLE_DEVICES="$DEVICE"
+# Krater's busy-spin wait works around Windows WDDM wake-up latency; on Linux ROCm it can hit 2 s stalls.
+export BASALT_KRATER_SPIN="${BASALT_KRATER_SPIN:-0}"
 cd "$REPO"
 echo "Krater on HIP device $DEVICE ($ARCH). Models load on their first request."
 exec "$EXE" serve --config "$CONFIG" --python "$PYTHON_BIN" "${EXTRA_ARGS[@]}"
