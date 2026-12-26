@@ -55,7 +55,25 @@ Other `gfx1100` cards and smaller amounts of RAM are untested.
 
 ## Quick start
 
-Run in PowerShell:
+### Linux (ROCm)
+
+Requires ROCm (including `hipcub` and `rocprim` headers), `cmake`, `ninja`, and Python 3.12+:
+
+```bash
+git clone https://github.com/MoFaye/krater.git
+cd krater
+
+# Create .venv, install Python dependencies, and build the engine for gfx1100
+./krater/install.sh
+
+# Download and prepare a model
+.venv/bin/python krater/models.py qwen4
+
+# Start the server (stop with ./krater/stop.sh)
+./krater/start.sh
+```
+
+### Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/syntstar/krater.git
