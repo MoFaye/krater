@@ -36,10 +36,10 @@ if [[ "$DEVICE" -lt 0 ]]; then
     unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES || true
     if command -v rocminfo >/dev/null 2>&1; then
         DEVICE="$(rocminfo | awk -v arch="$ARCH" '
-            /Device Type:[[:space:]]+GPU/ { is_gpu=1; next }
-            /Device Type:[[:space:]]+CPU/ { is_gpu=0; next }
-            is_gpu && /Name:[[:space:]]+gfx/ {
-                if ($2 == arch) { print idx; exit }
+            /^Agent [0-9]+/ { name=""; next }
+            /^  Name:[[:space:]]+/ { name=$2; next }
+            /Device Type:[[:space:]]+GPU/ {
+                if (name == arch) { print idx + 0; exit }
                 idx++
             }
         ')"
