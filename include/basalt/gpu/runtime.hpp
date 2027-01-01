@@ -279,14 +279,78 @@ inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cud
     if (krater_reroute(dst, src, count, kind)) return basalt::gpu::HostAlias::get().copy(dst, src, count, kind, stream);
     return hipMemcpyAsync(dst, src, count, kind, stream);
 }
+inline bool hip_memcpy2d_vmm_fallback_ok(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                         size_t width, size_t height, cudaMemcpyKind kind) {
+    if (height <= 1 || width == 0 || dpitch < width || spitch < width || dst == nullptr || src == nullptr)
+        return false;
+    switch (kind) {
+        case hipMemcpyHostToHost:
+        case hipMemcpyHostToDevice:
+        case hipMemcpyDeviceToHost:
+        case hipMemcpyDeviceToDevice:
+        case hipMemcpyDefault:
+            break;
+        default:
+            return false;
+    }
+    const size_t steps = height - 1;
+    const size_t max_sz = ~size_t(0);
+    if (dpitch > (max_sz - width) / steps || spitch > (max_sz - width) / steps) return false;
+    const size_t dspan = steps * dpitch + width;
+    const size_t sspan = steps * spitch + width;
+    const uintptr_t max_up = ~uintptr_t(0);
+    const uintptr_t daddr = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t saddr = reinterpret_cast<uintptr_t>(src);
+    if (daddr > max_up - dspan || saddr > max_up - sspan) return false;
+    return true;
+}
+inline cudaError_t hip_memcpy2d_vmm_fallback(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                             size_t width, size_t height, cudaMemcpyKind kind,
+                                             cudaStream_t stream, bool async) {
+    (void) hipGetLastError();
+    // ROCm 7.x CLR rejects hipMemcpy2D[Async] when a strided 2D span crosses a VMM granule (2 MiB) boundary.
+    // Split along 2 MiB boundaries of both endpoints, using 1D hipMemcpy[Async] for any single straddling row.
+    constexpr size_t kGran = 2ull << 20;
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    size_t rem = height;
+    while (rem > 0) {
+        auto fit = [&](uintptr_t addr, size_t pitch) -> size_t {
+            if (pitch == 0 || pitch > kGran) return 1;
+            const size_t left = kGran - (size_t) (addr % kGran);
+            if (left < width) return 1;
+            const size_t n = 1 + (left - width) / pitch;
+            return n > rem ? rem : n;
+        };
+        const size_t n_d = fit(reinterpret_cast<uintptr_t>(d), dpitch);
+        const size_t n_s = fit(reinterpret_cast<uintptr_t>(s), spitch);
+        const size_t n = n_d < n_s ? n_d : n_s;
+        const cudaError_t e = n > 1
+            ? (async ? hipMemcpy2DAsync(d, dpitch, s, spitch, width, n, kind, stream)
+                     : hipMemcpy2D(d, dpitch, s, spitch, width, n, kind))
+            : (async ? hipMemcpyAsync(d, s, width, kind, stream)
+                     : hipMemcpy(d, s, width, kind));
+        if (e != hipSuccess) return e;
+        d += n * dpitch;
+        s += n * spitch;
+        rem -= n;
+    }
+    return hipSuccess;
+}
 inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch,
                                 size_t width, size_t height, cudaMemcpyKind kind) {
-    return hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    const cudaError_t e = hipMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    if (e == hipErrorInvalidValue && hip_memcpy2d_vmm_fallback_ok(dst, dpitch, src, spitch, width, height, kind))
+        return hip_memcpy2d_vmm_fallback(dst, dpitch, src, spitch, width, height, kind, nullptr, false);
+    return e;
 }
 inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch,
                                      size_t width, size_t height, cudaMemcpyKind kind,
                                      cudaStream_t stream = nullptr) {
-    return hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+    const cudaError_t e = hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream);
+    if (e == hipErrorInvalidValue && hip_memcpy2d_vmm_fallback_ok(dst, dpitch, src, spitch, width, height, kind))
+        return hip_memcpy2d_vmm_fallback(dst, dpitch, src, spitch, width, height, kind, stream, true);
+    return e;
 }
 inline cudaError_t cudaMemcpyPeerAsync(void* dst, int dstDevice, const void* src, int srcDevice,
                                        size_t count, cudaStream_t stream = nullptr) {
