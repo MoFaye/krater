@@ -7,7 +7,7 @@
 | GPU | Radeon RX 7900 XTX 24 GB, stock settings, Adrenalin 26.12.1 |
 | CPU and RAM | Ryzen 7 9800X3D, 64 GB DDR5-6400 |
 | System | Windows 11 Pro |
-| Date | Krater: December 30, 2026. llama.cpp and Caldera: earlier in December 2026 |
+| Date | Krater: January 1, 2027 (Qwen4, Mistral 5 Nano) and December 30, 2026 (Muse Glimmer). llama.cpp and Caldera: earlier in December 2026 |
 | Method | One request at a time, 128K context, timed at the client over the streamed reply |
 
 | Model | Krater | llama.cpp |
@@ -22,12 +22,12 @@ For Qwen4 and Muse Glimmer the quantization formats differ, which may account fo
 
 | Model | llama.cpp (tok/s) | Krater (tok/s) | Speedup |
 | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 145 | 368 | 2.5x |
-| Mistral 5 Nano 95B-A7B | 34 | 162 | 4.8x |
+| Qwen4-35B-A3B | 145 | 374 | 2.6x |
+| Mistral 5 Nano 95B-A7B | 34 | 165 | 4.9x |
 | Muse Glimmer 1.5 30B | 73 ¹ | 149 | not comparable ¹ |
 | Muse Glimmer 1.5 30B Heretic | 73 ¹ | 152 | not comparable ¹ |
 
-The Krater figures are averages over the six tasks in `krater\bench.py`, 400 tokens each, and over runs 2 to 5. The text is sampled, so runs differ: 362 to 371 tok/s for Qwen4, 152 to 166 for Mistral 5 Nano, 142 to 160 for Muse Glimmer and 144 to 160 for Heretic.
+The Krater figures are averages over the six tasks in `krater\bench.py`, 400 tokens each, and over runs 2 to 5. The text is sampled, so runs differ: 367 to 381 tok/s for Qwen4, 159 to 168 for Mistral 5 Nano, 142 to 160 for Muse Glimmer and 144 to 160 for Heretic.
 
 ¹ The llama.cpp figure for Muse Glimmer is an average over a separate set of 14 tasks with the Heretic model. On that set, an earlier Krater version reached 108 tok/s (1.5x). It has not been repeated with the current version.
 
@@ -35,21 +35,21 @@ With speculative decoding, speed depends on how predictable the output is. Krate
 
 | Task | Qwen4 | Mistral 5 Nano | Muse Glimmer | Muse Glimmer Heretic |
 | --- | ---: | ---: | ---: | ---: |
-| Editing a file | 757 | 196 | 268 | 285 |
-| New code | 407 | 172 | 139 | 160 |
-| JSON | 479 | 165 | 275 | 294 |
-| Reasoning | 301 | 154 | 122 | 118 |
-| Prose | 264 | 140 | 107 | 107 |
+| Editing a file | 762 | 215 | 268 | 285 |
+| New code | 463 | 181 | 139 | 160 |
+| JSON | 476 | 168 | 275 | 294 |
+| Reasoning | 296 | 155 | 122 | 118 |
+| Prose | 271 | 136 | 107 | 107 |
 
 Qwen4 compared with the other engines:
 
 | Task | llama.cpp (tok/s) | Caldera (tok/s) | Krater (tok/s) |
 | --- | ---: | ---: | ---: |
-| Editing a file | 219 | 440 | 757 |
-| New code | 181 | 300 | 407 |
-| JSON | 169 | 330 | 479 |
-| Reasoning | 124 | 196 | 301 |
-| Prose | 109 | 178 | 264 |
+| Editing a file | 219 | 440 | 762 |
+| New code | 181 | 300 | 463 |
+| JSON | 169 | 330 | 476 |
+| Reasoning | 124 | 196 | 296 |
+| Prose | 109 | 178 | 271 |
 
 The Caldera figures are from commit `b1a4e80`, the version Krater is based on.
 
@@ -86,16 +86,22 @@ Muse Glimmer 1.5 30B, official NVFP4 pack, one task each:
 
 The prose and code tasks produced different text after the change. The strip layout alone cut their time per round by about 20 %.
 
-## Later updates (Windows 11, RX 7900 XTX)
+## January 1, 2027 update
 
-Verified on the same Windows 11 / RX 7900 XTX setup after merging the Qwen4 / HIP community PRs and porting lossless Caldera & Basalt fixes/optimizations (fixed greedy + 25K/70K needle retrieval suite, zero quality loss):
+Official `krater\bench.py` comparison against the December 30, 2026 baseline (same Windows 11 / RX 7900 XTX setup, runs 2 to 5 average, 100% needle retrieval, zero quality loss):
 
-| Model / Preset | Prompt length | Prompt (tok/s) | TTFT | Notes |
+| Model | Generation Dec 30 (tok/s) | Jan 1 (tok/s) | Prompt Dec 30 (tok/s) | Jan 1 (tok/s) | TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B (`qwen4-128k`) | 368 | **374** (+1.6%) | 7,286 | **8,182** (+12.3%) | **3.1 s** |
+| Mistral 5 Nano 95B-A7B (`mistral5-nano-128k`) | 162 | **165** (+1.9%) | 4,409 | **4,662** (+5.7%) | **5.2 s** |
+
+Additional long-context & KV checks on the same build:
+
+| Preset | Prompt length | Prompt (tok/s) | TTFT | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `qwen4-128k` (INT8 KV) | 26,044 | 8,109–8,226 | 3.17–3.21 s | 4/4 greedy SHAs bit-exact, 100% needle retrieval |
-| `qwen4-128k` (INT8 KV) | 69,574 | 7,846–7,870 | 8.84–8.87 s | 100% needle retrieval |
+| `qwen4-128k` (INT8 KV) | 69,574 | 7,846–7,870 | 8.84–8.87 s | 4/4 greedy SHAs bit-exact, 100% needle retrieval |
 | `qwen4-nvfp4-128k` (NVFP4 KV) | 26,044 | 8,159–8,190 | 3.18–3.20 s | +600 MiB free VRAM vs INT8 KV; DFlash 2 lane-1 halved to 68 MiB |
-| `mistral5-nano-128k` | 24,787 | 4,839–4,850 (server) / 4,683–4,699 (client) | 5.28–5.29 s | Mean greedy decode 169.1 tok/s (+3.9% vs 162.7 tok/s baseline); opt-in `BASALT_GDP_FUSED=1` `rows=1` fused GDP 12.5 µs vs 15.2–19.7 µs |
+| `mistral5-nano-128k` | 24,787 | 4,839–4,850 (server) / 4,683–4,699 (client) | 5.28–5.29 s | Opt-in `BASALT_GDP_FUSED=1` `rows=1` fused GDP 12.5 µs vs 15.2–19.7 µs |
 
 ## Prompt processing
 
@@ -103,8 +109,8 @@ Prompt of about 25K tokens:
 
 | Model | llama.cpp (tok/s) | Krater (tok/s) | Speedup | TTFT llama.cpp | TTFT Krater |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 3,077 | 7,286 | 2.4x | 8.7 s | 3.5 s |
-| Mistral 5 Nano 95B-A7B | 800 | 4,409 | 5.5x | 31.8 s | 5.5 s |
+| Qwen4-35B-A3B | 3,077 | 8,182 | 2.7x | 8.7 s | 3.1 s |
+| Mistral 5 Nano 95B-A7B | 800 | 4,662 | 5.8x | 31.8 s | 5.2 s |
 | Muse Glimmer 1.5 30B | 1,012 ¹ | 1,617 | 1.6x | 24.9 s | 14.9 s |
 | Muse Glimmer 1.5 30B Heretic | 1,012 | 1,616 | 1.6x | 24.9 s | 14.9 s |
 

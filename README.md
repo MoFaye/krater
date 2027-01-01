@@ -33,15 +33,15 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 
 | Model | Engine | Generation (tok/s) | Prompt (tok/s) | TTFT |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | **Krater** | **368** | **7,286** | **3.5 s** |
+| Qwen4-35B-A3B | **Krater** | **374** | **8,182** | **3.1 s** |
 | | llama.cpp | 145 | 3,077 | 8.7 s |
-| Mistral 5 Nano 95B-A7B | **Krater** | **162** | **4,409** | **5.5 s** |
+| Mistral 5 Nano 95B-A7B | **Krater** | **165** | **4,662** | **5.2 s** |
 | | llama.cpp | 34 | 800 | 31.8 s |
 | Muse Glimmer 1.5 30B | **Krater** | **149** | **1,617** | **14.9 s** |
 | | llama.cpp | 73 ¹ | 1,012 | 24.9 s |
 | Muse Glimmer 1.5 30B Heretic | **Krater** | **152** | **1,616** | **14.9 s** |
 
-The Krater rows were measured on December 30, 2026 with `krater\bench.py`. Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset. Subsequent updates raised Qwen4 26K prompt speed to ~8,100–8,200 tok/s (70K at ~7,850 tok/s) and Mistral 5 Nano 25K prompt speed to ~4,850 tok/s (see [benchmarks](docs/krater/benchmarks.md)).
+Qwen4 and Mistral 5 Nano were measured on January 1, 2027 with `krater\bench.py` (Muse Glimmer rows: December 30, 2026). Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.
 
 ¹ Measured with the Heretic model on a different set of tasks, so it cannot be divided into the Krater figure. On that set, an earlier Krater version reached 108 tok/s (1.5x).
 
