@@ -279,9 +279,9 @@ __global__ void __launch_bounds__(256) krater_down_kernel(const unsigned long lo
             const float gt = __fdividef(1.0f, 1.0f + __expf(-S.g[c]));
 #pragma unroll
             for (int i = 0; i < kKrDownRows; ++i) {
-                float a;
-                if constexpr (NC == 1) a = kr_sum32(dx * float(kr_dot16(wq[i], u)));   // hip_i8row_shexp_t1_kernel's: the product goes into the first add
-                else a = kr_sum32(fmaf(dx, float(kr_dot16(wq[i], u)), 0.0f));
+                // Round the product before reducing, including T=1. Contracting it into the first
+                // lane add changes the shared expert when a draft changes the window width.
+                const float a = kr_sum32(fmaf(dx, float(kr_dot16(wq[i], u)), 0.0f));
                 if (lane == 0) S.out[(size_t) c * S.n_in + r0 + i] = (a * S.s_down[r0 + i]) * gt;
             }
         }
