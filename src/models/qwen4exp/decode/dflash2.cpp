@@ -587,9 +587,22 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;
-        need(N * NT, {N}, ln.rows);
-        need(N, {KV, KV}, ln.rows);
-        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        // Q8 MMA returns from gemm without using the split-K workspace. Check every commit
+        // width since some backends fall back to window GEMM only at intermediate sizes.
+        using Table = kernels::q8mma::Table;
+        auto always_mma = [&](Table table, int64_t K) {
+            for (int t = 1; t <= ln.rows; ++t)
+                if (!kernels::q8mma::takes(table, K, t)) return false;
+            return true;
+        };
+        if (fc_.fmt != wg::Format::Q8 || !always_mma(Table::Fc, N * NT)) need(N * NT, {N}, ln.rows);
+        const bool q8_kv = std::all_of(L_.begin(), L_.end(), [](const Layer& l) {
+            return l.k.fmt == wg::Format::Q8 && l.v.fmt == wg::Format::Q8;
+        });
+        if (!q8_kv || !always_mma(Table::Split, N)) {
+            need(N, {KV, KV}, ln.rows);
+            if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        }
         if (k == 0) {
             need(N, {4LL * groups}, RB);
             need(N, {AQ, KV, KV}, RB);
@@ -598,6 +611,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need(c_.ff, {N}, RB);
             need(N, {c_.rank}, RB);
         }
+        if (need_p == 0 && need_t == 0) continue;
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
         ln.ws.partial_floats = need_p;
