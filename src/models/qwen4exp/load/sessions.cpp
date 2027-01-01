@@ -8,6 +8,9 @@
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace basalt::models::qwen4exp::generate {
 
 namespace {
@@ -44,16 +47,24 @@ int64_t elastic_kv_floor(Context& context) {
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-#ifdef BASALT_BACKEND_HIP
+#if defined(BASALT_BACKEND_HIP) && defined(__linux__)
+    // Leave the unused part of a long context unbacked on the single-card Linux gfx1100 server
+    // (override with BASALT_KRATER_ELASTIC_KV=0). Keep flat allocations on other HIP devices and
+    // for multi-slot or split configurations.
+    const char* e = std::getenv("BASALT_KRATER_ELASTIC_KV");
+    hipDeviceProp_t prop{};
+    if ((e && std::atoi(e) == 0) || *context.multi_gpu || o.batch > 1 ||
+        hipGetDeviceProperties(&prop, 0) != hipSuccess || std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0)
+        return 0;
+#elif defined(BASALT_BACKEND_HIP)
     // On HIP/ROCm (both WDDM and Linux ROCm where 1 GiB hipMemCreate VMM segments OOM), keep elastic KV off by
     // default so ExpertCache uses a flat hipMalloc arena while leaving vmm::supported() true for models that require
     // VMM (e.g. Inkling-2) and explicit --vram-elastic.
     (void) o; (void) g; (void) split_same; (void) kv_base;
     return 0;
-#else
+#endif
     return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
            basalt::core::vmm::supported() && o.max_context > kv_base ? kv_base : 0;
-#endif
 }
 
 int sessions(Context& context) {
