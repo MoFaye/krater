@@ -3513,6 +3513,22 @@ class ThinkingBudget(unittest.TestCase):
 
         self.engine.generate = pt
 
+    def test_answer_room_caps_the_first_text_pass_when_the_whole_reply_fits(self):
+        self.svc.fit_max_tokens = True
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        self._pt_engine()
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.engine.caps.clear()
+                code, b = self.openai(max_tokens=400, stream=stream, temperature=0)
+                self.assertEqual(code, 200, b)
+                # The engine must stop on the budget even if a stop signal takes a whole window to arrive.
+                self.assertEqual(self.engine.caps, [200 - self.svc.wrap_up_cost(), 200])
+        self.engine.caps.clear()
+        code, b = self.openai(max_tokens=400, reasoning_budget=-1)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps, [400])
+
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
