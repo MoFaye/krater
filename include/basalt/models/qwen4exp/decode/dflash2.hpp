@@ -97,11 +97,11 @@ public:
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
-    /// The taps: [tap_rows(lane)][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving
-    /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
-    /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
+    /// Device taps [tap_rows(lane)][targets][n_embd]. Lane 0 reads the verify window's FP32 rows.
+    /// Lane 1 can run concurrently and takes the prompt's BF16 rows directly into the FC projection.
     static constexpr int kTapRows = 2048;
-    float* taps(int lane) const { return lane_[lane].taps; }
+    float* window_taps() const { return window_taps_; }
+    uint16_t* prompt_taps() const { return prompt_taps_; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
@@ -181,7 +181,7 @@ private:
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    uint8_t* w_ = nullptr;   // aligned projections in their device formats
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
@@ -196,12 +196,13 @@ private:
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
     const NativeHead* head_ = nullptr;
-    // scratch: a lane's taps and commit buffers, lane 0's also the draft's
+    float* window_taps_ = nullptr;
+    uint16_t* prompt_taps_ = nullptr;
+    // Commit buffers, lane 0's also the draft's
     struct Lane {
         int rows = 0;      // tap rows: a commit's rows
         int kv_rows = 0;   // rows of kb and vb
-        float* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
+        void* act = nullptr;   // BF16 context rows, lane 0 also packs taps and draft activations here
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
         int32_t* h_pos = nullptr;   // pinned, a ring of kStages * rows rows: the commits between two syncs fit in it
