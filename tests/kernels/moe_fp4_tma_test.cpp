@@ -1,11 +1,11 @@
-// tests/kernels/moe_fp4_tma_test.cpp - the prompt path's NVFP4 expert batch on the TMA kernels (fp4::run_batch where
+// tests/kernels/moe_fp4_tma_test.cpp - the prompt path's NVFP4 expert batch on CUDA TMA and HIP (fp4::run_batch where
 // fp4::tma_fits holds: the gate/up product, H's FP4 rounding, the down product) at a 2048-wide model with 512-wide
 // experts, 256 experts in batches of at most fp4::kMaxBatch planned by plan_blocks with the gate/up blocks, as the
 // qwen4exp prompt path runs them.  Synthetic NVFP4 experts (sub-block scales from subnormal to 2^3, every code).
 // Each check fails the test:
 //   - the plan (tile, block and gate-block offsets) against a CPU count;
 //   - the token planes' code and scale bytes and the token scales bitwise against a CPU rounding (token scale
-//     amax / (6 * 448), a UE4M3 scale per 16 values, E2M1 codes to nearest even, a negative zero keeping its sign);
+//     amax / (6 * 448), a UE4M3 scale per 16 values, E2M1 codes with the backend's layout and rounding);
 //   - H (BF16) against a double tail-scaled SwiGLU of the products on those codes, within H's rounding;
 //   - H's token scales bitwise against a CPU rounding of the GPU's H; the down product on that rounding in double:
 //     FP32 rows to RMS 1e-4 a row, BF16 rows (`dm16`) the FP32 rows rounded, bitwise;
@@ -38,6 +38,14 @@
 namespace {
 namespace fp4 = basalt::prefill::fp4;
 
+// The HIP quantizer packs adjacent activation codes and rounds E2M1 ties up in
+// magnitude. The CUDA TMA path pairs columns eight apart and rounds ties to even.
+#if defined(BASALT_BACKEND_HIP)
+constexpr bool hip_layout = true;
+#else
+constexpr bool hip_layout = false;
+#endif
+
 constexpr int N = 2048, FF = 512, E = 256, TOPK = 8;
 constexpr size_t GU_ROW = (size_t) N / 64 * 36, D_ROW = (size_t) FF / 64 * 36;
 constexpr size_t UP_OFF = GU_ROW * FF, DOWN_OFF = 2 * UP_OFF, TAIL_OFF = DOWN_OFF + D_ROW * N;
@@ -46,7 +54,7 @@ constexpr int64_t GUARD = 64;   // rows past the last that must stay untouched
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "moe_fp4_tma_test: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
+        std::fprintf(stderr, "moe_fp4_tma_test: GPU error (%s): %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -122,22 +130,22 @@ uint8_t e4m3_code(float v) {
     const float a = tab[(size_t) lo], b = tab[(size_t) (lo + 1)], mid = 0.5f * (a + b);
     return (uint8_t) (v < mid ? lo : v > mid ? lo + 1 : (lo & 1 ? lo + 1 : lo));
 }
-// the nearest E2M1 code, ties to the even code, saturating at 6; the sign bit is the value's, a negative zero's too
+// The nearest E2M1 code, saturating at 6. HIP tests v < 0 and CUDA preserves a negative zero.
 unsigned e2m1_code(float v) {
     static const float val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float a = std::fabs(v);
     unsigned c = 7;
     for (unsigned i = 0; i < 7; ++i) {
         const float mid = 0.5f * (val[i] + val[i + 1]);
-        if (a < mid || (a == mid && (i & 1) == 0)) { c = i; break; }
+        if (a < mid || (!hip_layout && a == mid && (i & 1) == 0)) { c = i; break; }
     }
-    return (std::signbit(v) ? 8u : 0u) | c;
+    const bool negative = hip_layout ? v < 0.0f : std::signbit(v);
+    return (negative ? 8u : 0u) | c;
 }
 
 // A row's FP4 rounding as the quantizers do it: q[i] the E2M1 value times its UE4M3 scale, the token scale g apart;
-// codes and scales the bytes the token planes hold (16 values' 8 bytes, value j in byte j's low nibble and value j + 8
-// in its high one; a UE4M3 byte per 16 values).  `tokens`: quantize_tokens' guards on non-finite reciprocals; else
-// quantize_bf16's.
+// codes and scales the bytes the token planes hold (two values per byte, a UE4M3 byte per 16 values).
+// `tokens` selects the input quantizer's reciprocal guards instead of the BF16 path's.
 struct A4 {
     float g = 0.0f;
     std::vector<float> sd, q;
@@ -151,9 +159,12 @@ A4 round_row(const float* x, int n, bool tokens) {
     a.scales.resize((size_t) n / 16);
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
-    a.g = amax * (1.0f / (6.0f * 448.0f));
+    // Keep the scale operations in the order used by each device quantizer.
+    a.g = hip_layout ? amax / (6.0f * 448.0f) : amax * (1.0f / (6.0f * 448.0f));
     float inv_g;
-    if (tokens) {
+    if (hip_layout) {
+        inv_g = a.g > 0.0f ? 1.0f / (6.0f * a.g) : 0.0f;
+    } else if (tokens) {
         const float raw = a.g > 0.0f ? 1.0f / a.g : 0.0f;
         inv_g = std::isfinite(raw) ? raw : 0.0f;
     } else {
@@ -162,7 +173,7 @@ A4 round_row(const float* x, int n, bool tokens) {
     for (int b = 0; b < n / 16; ++b) {
         float bm = 0.0f;
         for (int j = 0; j < 16; ++j) bm = std::max(bm, std::fabs(x[16 * b + j]));
-        const uint8_t sb = e4m3_code(bm * inv_g * (1.0f / 6.0f));
+        const uint8_t sb = e4m3_code(hip_layout ? bm * inv_g : bm * inv_g * (1.0f / 6.0f));
         const float sd = e4m3_value(sb);
         float inv;
         if (tokens) {
@@ -177,7 +188,9 @@ A4 round_row(const float* x, int n, bool tokens) {
         for (int j = 0; j < 16; ++j) {
             const unsigned c = e2m1_code(x[16 * b + j] * inv);
             a.q[(size_t) (16 * b + j)] = e2m1_value(c) * sd;
-            a.codes[(size_t) (8 * b + (j & 7))] |= (uint8_t) (c << (j < 8 ? 0 : 4));
+            const int byte = hip_layout ? j / 2 : j & 7;
+            const int high = hip_layout ? j & 1 : j >= 8;
+            a.codes[(size_t) (8 * b + byte)] |= (uint8_t) (c << (4 * high));
         }
     }
     return a;
@@ -410,7 +423,8 @@ void check_plan(const char* name, const Routing& R, const Run& r) {
         const int c = R.bounds[(size_t) e + 1] - R.bounds[(size_t) e];
         t += (c + 63) / 64;
         b += (c + 127) / 128;
-        g += (c + 191) / 192;
+        constexpr int gate_rows = hip_layout ? 128 : 192;
+        g += (c + gate_rows - 1) / gate_rows;
     }
 }
 
@@ -533,6 +547,12 @@ void check_products(const char* name, const Routing& R, const std::vector<A4>& t
 }
 
 void check_zero_and_guard(const char* name, const Routing& R, const Run& r) {
+    // The large routing checks CPU products on sampled rows. Check finiteness on every row.
+    auto finite16 = [](uint16_t v) { return (v & 0x7f80u) != 0x7f80u; };
+    if (!std::all_of(r.h.begin(), r.h.end(), finite16) ||
+        !std::all_of(r.out16.begin(), r.out16.end(), finite16) ||
+        !std::all_of(r.out32.begin(), r.out32.end(), [](float v) { return std::isfinite(v); }))
+        fail(std::string(name) + ": non-finite activation or output");
     bool zero = true;
     for (int64_t row = 0; row < R.rows(); ++row) {
         if (R.ids[(size_t) row] != 0) continue;
@@ -578,6 +598,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     if (!fp4::tma_fits(N, FF)) {
+        if (hip_layout) return 77;   // no supported WMMA device
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);
         return 1;
     }
