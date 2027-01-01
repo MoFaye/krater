@@ -606,6 +606,105 @@ void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     cudaFree(d_y);
 }
 
+// Dual gate+up split-K (E >= 12 * 128, F < 8192, 3 * F <= max_out) + boundary (max_out = 3 * F - 1) + graph capture.
+void test_dual_splitk_and_graph(cudaStream_t st) {
+    constexpr int E = 1664, F = 2048;   // 13 Hadamard blocks in K, eligible for splits = 3 when max_out >= 6144
+    struct Case {
+        const char* name;
+        int gate_n, up_n, down_n;
+    };
+    const Case cases[] = {
+        {"splitk equal 56/56/56", 56, 56, 56},
+        {"splitk same-bucket 54/60/60", 54, 60, 60},
+        {"splitk cross-bucket 40/48/54", 40, 48, 54},
+    };
+    const int64_t rooms[] = {3 * F, 3 * F - 1};   // splits=3 vs splits=1 boundary
+    const std::vector<float> x64 = make_inputs(64, E, 4900);
+    std::vector<float> x64_bf;
+    const std::vector<uint16_t> x64_u16 = to_bf16(x64, x64_bf);
+    uint16_t* d_x16 = nullptr;
+    float* d_ym = nullptr;
+    need_cuda(cudaMalloc(&d_x16, x64_u16.size() * 2), "malloc x16 splitk");
+    need_cuda(cudaMalloc(&d_ym, (size_t) 64 * E * 4), "malloc ym splitk");
+    need_cuda(cudaMemcpy(d_x16, x64_u16.data(), x64_u16.size() * 2, cudaMemcpyHostToDevice), "copy x16 splitk");
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const Case& c = cases[ci];
+        HostStqMat mgate, mup, mdown;
+        mgate.fill_random(F, E, c.gate_n, (uint32_t) (5000 + 3 * ci));
+        mup.fill_random(F, E, c.up_n, (uint32_t) (5001 + 3 * ci));
+        mdown.fill_random(E, F, c.down_n, (uint32_t) (5002 + 3 * ci));
+        mgate.upload();
+        mup.upload();
+        mdown.upload();
+
+        std::vector<float> g_ref(4 * F), u_ref(4 * F), h_ref(4 * F), mlp_ref(4 * E);
+        const int tg = cpu::kStqPairTypeBase + (c.gate_n - 24) / 2;
+        const int tu = cpu::kStqPairTypeBase + (c.up_n - 24) / 2;
+        const int td = cpu::kStqPairTypeBase + (c.down_n - 24) / 2;
+        cpu::stq_dense_ref_f64(tg, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x64_bf.data(), E, 4, g_ref.data(), F);
+        cpu::stq_dense_ref_f64(tu, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x64_bf.data(), E, 4, u_ref.data(), F);
+        for (size_t i = 0; i < h_ref.size(); ++i)
+            h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+        cpu::stq_dense_ref_f64(td, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 4, mlp_ref.data(), E);
+
+        for (int64_t room : rooms) {
+            const size_t bytes = mg::stq_decode_scratch_bytes(64, 2 * E, room);
+            void* buf = nullptr;
+            need_cuda(cudaMalloc(&buf, bytes), "malloc splitk scratch");
+            mg::StqDecodeScratch lsc;
+            mg::stq_decode_scratch_init(lsc, buf, 64, 2 * E, room);
+
+            std::vector<float> y1(E), y4(4 * E), y16(16 * E), y17(17 * E), y64(64 * E);
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, lsc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync splitk 4");
+            need_cuda(cudaMemcpy(y4.data(), d_ym, y4.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 4");
+            const ErrorStats es = compare_vecs(y4.data(), mlp_ref.data(), mlp_ref.size());
+            check(es.agg_rel < 1.5e-3, std::string(c.name) + " room=" + std::to_string(room) +
+                                           " parity vs f64 (agg_rel=" + std::to_string(es.agg_rel) + ")");
+
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 1, lsc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync splitk 1");
+            need_cuda(cudaMemcpy(y1.data(), d_ym, y1.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 1");
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, lsc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync splitk 16");
+            need_cuda(cudaMemcpy(y16.data(), d_ym, y16.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 16");
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 17, lsc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync splitk 17");
+            need_cuda(cudaMemcpy(y17.data(), d_ym, y17.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 17");
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 64, lsc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync splitk 64");
+            need_cuda(cudaMemcpy(y64.data(), d_ym, y64.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 64");
+            const bool t_eq = std::memcmp(y1.data(), y4.data(), E * 4) == 0 &&
+                              std::memcmp(y4.data(), y16.data(), 4 * E * 4) == 0 &&
+                              std::memcmp(y16.data(), y17.data(), 16 * E * 4) == 0 &&
+                              std::memcmp(y17.data(), y64.data(), 17 * E * 4) == 0;
+            check(t_eq, std::string(c.name) + " room=" + std::to_string(room) + " bitwise T=1,4,16,17,64 identity");
+
+            if (ci == 0 && room == 3 * F) {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                need_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin splitk capture");
+                mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 16, lsc, st);
+                need_cuda(cudaStreamEndCapture(st, &graph), "end splitk capture");
+                need_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate splitk");
+                need_cuda(cudaMemsetAsync(d_ym, 0, 16 * E * 4, st), "zero splitk ym");
+                need_cuda(cudaGraphLaunch(exec, st), "launch splitk graph");
+                need_cuda(cudaGraphLaunch(exec, st), "replay splitk graph");
+                need_cuda(cudaStreamSynchronize(st), "sync splitk graph");
+                std::vector<float> ygr(16 * E);
+                need_cuda(cudaMemcpy(ygr.data(), d_ym, ygr.size() * 4, cudaMemcpyDeviceToHost), "copy splitk graph");
+                check(std::memcmp(ygr.data(), y16.data(), 16 * E * 4) == 0, "dual split-K graph capture & replay bit-identical");
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+            cudaFree(buf);
+        }
+    }
+    cudaFree(d_x16);
+    cudaFree(d_ym);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -633,6 +732,7 @@ int main(int argc, char** argv) {
     test_geometries_and_t_identity(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
+    test_dual_splitk_and_graph(st);
     test_attn_merge_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);
 

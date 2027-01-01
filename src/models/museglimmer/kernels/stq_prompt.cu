@@ -180,6 +180,7 @@ struct PromptGemmArgs {
     int64_t ld_y;
     int K, M, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    int rows;   // of the whole matrix
 };
 
 constexpr int kPromptWarps = 8;
@@ -455,12 +456,22 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
     if (M < 1 || M > sc.max_rows) throw std::invalid_argument("stq_prompt: M outside 1..max_rows");
 }
 
+// The gfx11 products take each token's activations on one scale: once, in place, when a chunk's `hi` is complete.
+void normalize_g11([[maybe_unused]] __half* hi, [[maybe_unused]] float* inv, [[maybe_unused]] int K, [[maybe_unused]] int M,
+                   [[maybe_unused]] int n_mat, [[maybe_unused]] cudaStream_t st) {
+#if defined(BASALT_BACKEND_HIP)
+    if (!basalt::kernels::stq_g11::available()) return;
+    basalt::kernels::stq_g11::launch_prompt_normalize(hi, inv, K, M, n_mat, st);
+    check_cuda("stq_prompt_normalize_g11");
+#endif
+}
+
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
 #if defined(BASALT_BACKEND_HIP)
     if (basalt::kernels::stq_g11::available()) {
-        basalt::kernels::stq_g11::PromptGemmArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.ld_y, a.K, a.M,
-                                                    a.row0, a.strip_rows, a.n, a.n_mat, a.mult, a.mask0, a.mask1};
+        const basalt::kernels::stq_g11::PromptGemmArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.ld_y, a.K, a.M,
+                                                          a.row0, a.strip_rows, a.n, a.n_mat, a.rows};
         basalt::kernels::stq_g11::launch_prompt_gemm(ga, st);
         check_cuda("stq_prompt_g11");
         return;
@@ -500,6 +511,7 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.rows = (int) m0.rows;
     return a;
 }
 
@@ -518,6 +530,7 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
                        x, x_bf16, gate.suh, up.suh, hi_in, sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_in_gu");
     }
+    normalize_g11(hi_in, sc.inv_in, (int) gate.K, M, 2, st);
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += StqPromptScratch::kStripRows) {
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
@@ -574,6 +587,7 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, inv, (int) m.K, M);
     check_cuda("stq_prompt_in");
+    normalize_g11(hi, inv, (int) m.K, M, 1, st);
     const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
     if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
     else launch_prompt_gemm_t<false>(args, st);
@@ -612,6 +626,7 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     }
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
+    normalize_g11(hi_down, sc.inv_down, (int) down.K, M, 1, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
@@ -635,6 +650,7 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     }
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
+    normalize_g11(hi_down, sc.inv_down, (int) down.K, M, 1, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);

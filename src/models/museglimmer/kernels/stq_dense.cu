@@ -245,31 +245,41 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(Dens
 
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
 
-__device__ __forceinline__ void dense_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
-                                                const float* u, const uint16_t* svh, float* y, int rows, int64_t ld_y) {
+// The inner product of token t, output i: the sum of `splits` partial results of [T][rows] each.
+__device__ __forceinline__ float load_inner(const float* u, int t, int T, int rows, int i, [[maybe_unused]] int splits) {
+    const size_t at = (size_t) t * (size_t) rows + (size_t) i;
+    float v = u[at];
+#if defined(BASALT_BACKEND_HIP)
+    for (int s = 1; s < splits; ++s) v += u[(size_t) s * (size_t) T * (size_t) rows + at];
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void dense_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm, const float* u,
+                                                const uint16_t* svh, float* y, int rows, int64_t ld_y, int splits) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int t = (int) by, i = (int) bx * kHad + (int) tx;
-    const float v = fwht128(u[(size_t) t * (size_t) rows + (size_t) i], sm, (int) tx);
+    const float v = fwht128(load_inner(u, t, (int) gridDim.y, rows, i, splits), sm, (int) tx);
     y[(size_t) t * (size_t) ld_y + (size_t) i] = v * __half2float(__ushort_as_half(svh[i]));
 }
 
 __global__ void __launch_bounds__(kHad) stq_dense_out_kernel(const float* u, const uint16_t* svh, float* y, int rows,
-                                                             int64_t ld_y) {
+                                                             int64_t ld_y, int splits) {
     __shared__ float sm[kHad];
-    dense_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, u, svh, y, rows, ld_y);
+    dense_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, u, svh, y, rows, ld_y, splits);
 }
 
 __device__ __forceinline__ void dense_swiglu_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
                                                    const float* ug, const float* uu, const uint16_t* svh_g,
                                                    const uint16_t* svh_u, uint16_t* act_h, float* y_f32,
                                                    const uint16_t* down_suh, __half* down_hi, float* down_inv,
-                                                   int rows) {
+                                                   int rows, int splits) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int t = (int) by, i = (int) bx * kHad + (int) tx;
-    const float gv = fwht128(ug[(size_t) t * (size_t) rows + (size_t) i], sm, (int) tx) * __half2float(__ushort_as_half(svh_g[i]));
-    const float uv = fwht128(uu[(size_t) t * (size_t) rows + (size_t) i], sm, (int) tx) * __half2float(__ushort_as_half(svh_u[i]));
+    const float gv = fwht128(load_inner(ug, t, (int) gridDim.y, rows, i, splits), sm, (int) tx) * __half2float(__ushort_as_half(svh_g[i]));
+    const float uv = fwht128(load_inner(uu, t, (int) gridDim.y, rows, i, splits), sm, (int) tx) * __half2float(__ushort_as_half(svh_u[i]));
     const float h = (gv / (1.0f + expf(-gv))) * uv;
     if (act_h) act_h[(size_t) t * (size_t) rows + (size_t) i] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
     if (y_f32) y_f32[(size_t) t * (size_t) rows + (size_t) i] = h;
@@ -282,11 +292,11 @@ __device__ __forceinline__ void dense_swiglu_stage(unsigned bx, unsigned by, uns
 __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug, const float* uu, const uint16_t* svh_g,
                                                                 const uint16_t* svh_u, uint16_t* act_h, float* y_f32,
                                                                 const uint16_t* down_suh, __half* down_hi,
-                                                                float* down_inv, int rows) {
+                                                                float* down_inv, int rows, int splits) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     dense_swiglu_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, ug, uu, svh_g, svh_u, act_h, y_f32, down_suh,
-                       down_hi, down_inv, rows);
+                       down_hi, down_inv, rows, splits);
 }
 
 template<class Kernel>
@@ -304,11 +314,20 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
     }
 }
 
-void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+// Partial sums launch_rows leaves in inner_u for the output stage to add (1: the finished product).
+int inner_splits(const StqDenseMat& m, const StqDecodeScratch& sc) {
+#if defined(BASALT_BACKEND_HIP)
+    if (basalt::kernels::stq_g11::available()) return basalt::kernels::stq_g11::dense_splits(m.rows, m.K, sc.max_out);
+#endif
+    (void) m, (void) sc;
+    return 1;
+}
+
+void launch_rows(const DenseRowsArgs& a, [[maybe_unused]] int splits, cudaStream_t st) {
 #if defined(BASALT_BACKEND_HIP)
     if (basalt::kernels::stq_g11::available()) {
-        basalt::kernels::stq_g11::DenseRowsArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.K, a.rows, a.T, a.n, a.n_mat,
-                                                   a.mult, a.mask0, a.mask1, a.n1, a.mult1, a.mask0_1, a.mask1_1};
+        const basalt::kernels::stq_g11::DenseRowsArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.K, a.rows, a.T, a.n, a.n_mat,
+                                                         a.n1, splits};
         basalt::kernels::stq_g11::launch_dense_rows(ga, st);
         check_cuda("stq_dense_g11");
         return;
@@ -410,8 +429,12 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t 
 }
 
 void stq_dense_prepare_device() {
-    // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8 prompt SMEM before capture.
+    // Decode kernels use <= 17 KiB static SMEM; cache current device SM count / gfx1100 capability and configure
+    // MXFP8 prompt SMEM before stream capture.
     (void) current_device_sm_count();
+#if defined(BASALT_BACKEND_HIP)
+    (void) basalt::kernels::stq_g11::available();
+#endif
     stq_prompt_mxfp8_prepare_device();
 }
 
@@ -424,9 +447,10 @@ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, 
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) T), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, sc.act_inv, (int) m.K, T);
     check_cuda("stq_dense_in");
-    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    const int splits = inner_splits(m, sc);
+    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), splits, st);
     bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
-                   m.svh, y, (int) m.rows, ld_y);
+                   m.svh, y, (int) m.rows, ld_y, splits);
     check_cuda("stq_dense_out");
 }
 
@@ -443,19 +467,20 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
                    x_bf16, gate.suh, up.suh, hi, sc.act_inv, (int) gate.K, T);
     check_cuda("stq_dense_in_gu");
     float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
+    const int splits = inner_splits(gate, sc);
+    float* uu = sc.inner_u + (size_t) splits * (size_t) T * (size_t) gate.rows;
+    // Generic backend: dual gate+up when the rates match or sit in one Dyn bucket, otherwise one launch per matrix.
+    // The gfx1100 backend always dispatches one tuned launch per matrix.
     if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
+        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), splits, st);
     } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
+        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), splits, st);
         launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
                                    sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
+                    splits, st);
     }
     bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, ug,
-                   uu, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
+                   uu, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows, splits);
     check_cuda("stq_dense_swiglu");
 }
 
@@ -473,23 +498,25 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
                    x_bf16, gate.suh, up.suh, hi, sc.act_inv, (int) gate.K, T);
     check_cuda("stq_dense_in_mlp");
     float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
+    const int splits = inner_splits(gate, sc);
+    float* uu = sc.inner_u + (size_t) splits * (size_t) T * (size_t) gate.rows;
+    // Generic backend: dual gate+up when the rates match or sit in one Dyn bucket, otherwise one launch per matrix.
+    // The gfx1100 backend always dispatches one tuned launch per matrix.
     if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
+        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), splits, st);
     } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
+        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), splits, st);
         launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
                                    sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
+                    splits, st);
     }
     bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (gate.rows / kHad), (unsigned) T), dim3(kHad), 0, st, ug,
-                   uu, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
+                   uu, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows, splits);
     check_cuda("stq_dense_swiglu_down_in");
-    launch_rows(make_rows_args(down, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    const int down_splits = inner_splits(down, sc);
+    launch_rows(make_rows_args(down, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), down_splits, st);
     bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) T), dim3(kHad), 0, st,
-                   sc.inner_u, down.svh, y, (int) down.rows, ld_y);
+                   sc.inner_u, down.svh, y, (int) down.rows, ld_y, down_splits);
     check_cuda("stq_dense_down_out");
 }
 
@@ -499,9 +526,10 @@ void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T,
     validate_mat(m, T, sc);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
-    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    const int splits = inner_splits(m, sc);
+    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), splits, st);
     bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
-                   m.svh, y, (int) m.rows, ld_y);
+                   m.svh, y, (int) m.rows, ld_y, splits);
     check_cuda("stq_dense_out_prepped");
 }
 
