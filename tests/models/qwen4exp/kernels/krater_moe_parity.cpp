@@ -35,7 +35,7 @@ static int g_bad = 0;
 static void cmp(const char* what, int T, const std::vector<float>& a, const std::vector<float>& b) {
     size_t diff = 0; double mx = 0, ref = 0;
     for (size_t i = 0; i < a.size(); ++i) {
-        if (std::memcmp(&a[i], &b[i], 4) != 0) ++diff;
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::memcmp(&a[i], &b[i], 4) != 0) ++diff;
         mx = std::max(mx, std::fabs((double) a[i] - b[i])); ref = std::max(ref, std::fabs((double) a[i]));
     }
     if (diff) ++g_bad;
@@ -169,6 +169,12 @@ int main(int argc, char** argv) {
             cmp("shared", T, down(sh[0], (size_t) T * N), down(sh[1], (size_t) T * N));
             cmp("parts", T, down(parts[0], (size_t) cap * N), down(parts[1], (size_t) cap * N));
             cmp("sum", T, down(sum[0], (size_t) T * N), down(sum[1], (size_t) T * N));
+            if (T > 1) {
+                // Decode the same anchor alone. Comparing only equal widths misses window-dependent rounding.
+                k::shared_expert_multi(1, dx, sw, nullptr, gate, u, dg, sh[0], N, F, s);
+                ck(cudaStreamSynchronize(s), "anchor");
+                cmp("anchor", T, down(sh[0], N), down(sh[1], N));
+            }
             for (void* p : {(void*) dp, (void*) ds, (void*) dd, (void*) dt, (void*) dn, (void*) dx, (void*) dw, (void*) dg, xq, scr, (void*) gate, (void*) u, ks.hq,
                             (void*) sh[0], (void*) sh[1], (void*) parts[0], (void*) parts[1], (void*) sum[0], (void*) sum[1]}) cudaFree(p);
         }
