@@ -78,6 +78,8 @@ cd krater
 ./krater/start.sh
 ```
 
+> **ROCm 7.x on Linux:** HIP runtimes before 7.14 do not wait for the page-table update of a virtual memory map, so Krater defaults to flat allocations on them (`BASALT_DISABLE_VMM=0` opts into virtual memory anyway; ROCm 10 / HIP 7.14+ enables it by default).
+
 ### Windows (PowerShell)
 
 ```powershell
@@ -96,9 +98,15 @@ powershell -ExecutionPolicy Bypass -File krater\start.ps1
 
 Open `http://127.0.0.1:8085` for the web chat. Close other programs that use the GPU before the model loads: Qwen4 reaches full speed only when all of its experts fit in VRAM.
 
+<<<<<<< HEAD
 To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater/SETUP.md) covers each step and troubleshooting.
 
 **Coding agents:** open the repository and ask the agent to read [AGENTS.md](AGENTS.md) and set up Krater.
+=======
+> **Process commit on Windows:** The HIP runtime keeps freed GPU memory for reuse, up to an eighth of the card's, and Windows counts it as the process's commit. Caldera sets `GPU_RESOURCE_CACHE_SIZE=256` (MiB) when the variable is unset, so that the buffers of a long prompt are given back after it; set the variable to choose another limit.
+
+See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) for full build flags, CLI options, and API usage.
+>>>>>>> dd80091 (hip: no virtual memory before HIP 7.14 on Linux, and a bounded cache of freed memory on Windows (#136))
 
 ## Models
 
