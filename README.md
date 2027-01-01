@@ -16,7 +16,7 @@ Forked from [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [
 </p>
 
 > [!NOTE]
-> This project is provided as is and is not actively maintained. For other Radeon GPUs or Linux, use [Caldera](https://github.com/yassinsolim/caldera).
+> This project is provided as is and is not actively maintained. Linux support covers only the RX 7900 XTX. For other Radeon GPUs, use [Caldera](https://github.com/yassinsolim/caldera).
 
 ## Features
 
@@ -50,7 +50,7 @@ Quantization formats differ between the engines for Qwen4 and Muse Glimmer. See 
 ## Requirements
 
 - AMD Radeon RX 7900 XTX (24 GB) with a current Adrenalin driver
-- Windows 11
+- Windows 11, or Linux with ROCm
 - 64 GB of system RAM
 - [Python](https://www.python.org/downloads/) 3.12 or newer (64-bit) and [Git](https://git-scm.com)
 - [Visual Studio 2022 Build Tools](krater/SETUP.md#1-tools) with the C++ workload
@@ -60,7 +60,25 @@ Other `gfx1100` cards and smaller amounts of RAM are untested.
 
 ## Quick start
 
-Run in PowerShell:
+### Linux (ROCm)
+
+Requires ROCm (including `hipcub` and `rocprim` headers), `cmake`, `ninja`, and Python 3.12+:
+
+```bash
+git clone https://github.com/syntstar/krater.git
+cd krater
+
+# Create .venv, install Python dependencies, and build the engine for gfx1100
+./krater/install.sh
+
+# Download and prepare a model
+.venv/bin/python krater/models.py qwen4
+
+# Start the server (stop with ./krater/stop.sh)
+./krater/start.sh
+```
+
+### Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/syntstar/krater.git

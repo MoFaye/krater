@@ -18,6 +18,7 @@ __pycache__/
 
 # Krater: local setup, saved conversations and counters
 /.rocm/
+/.rocm-headers/
 /conversations/
 /krater/config.json
 /krater/*.totals.*.json
