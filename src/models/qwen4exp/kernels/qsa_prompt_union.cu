@@ -175,11 +175,26 @@ __device__ __forceinline__ void nv4_decode16(const uint8_t* pool, long long r, i
         uint32_t w[2];
         __builtin_memcpy(w, blk + 2 + o, 8);
         const __half2 sc = nv4_scale_pair(db);
-        const uint32_t sb = *reinterpret_cast<const uint32_t*>(&sc);
-        const uint32_t s0 = (sb & 0xffffu) * 0x10001u, s1 = (sb >> 16) * 0x10001u;
-        const __half2 sl = *reinterpret_cast<const __half2*>(&s0), sh = *reinterpret_cast<const __half2*>(&s1);
+        const __half2 sl = __low2half2(sc), sh = __high2half2(sc);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
+#if defined(BASALT_HIP_GFX11)
+            const uint32_t wi = w[i];
+            const uint32_t even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, wi & 0x07070707u) | ((wi << 4) & 0x80808080u);
+            const uint32_t odd  = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (wi >> 4) & 0x07070707u) | (wi & 0x80808080u);
+            const uint32_t a0 = __builtin_amdgcn_perm(0u, even, 0x010C000Cu);
+            const uint32_t a1 = __builtin_amdgcn_perm(0u, even, 0x030C020Cu);
+            const uint32_t b0 = __builtin_amdgcn_perm(0u, odd,  0x010C000Cu);
+            const uint32_t b1 = __builtin_amdgcn_perm(0u, odd,  0x030C020Cu);
+            const __half2 vl0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
+            const __half2 vl1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sl);
+            const __half2 vh0 = __hmul2(*reinterpret_cast<const __half2*>(&b0), sh);
+            const __half2 vh1 = __hmul2(*reinterpret_cast<const __half2*>(&b1), sh);
+            lo[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vl0);
+            lo[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vl1);
+            hi[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vh0);
+            hi[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vh1);
+#else
             uint32_t d[4];
             e2m1x8_f16x2(w[i], d);
 #pragma unroll
@@ -190,6 +205,7 @@ __device__ __forceinline__ void nv4_decode16(const uint8_t* pool, long long r, i
                 lo[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v0);
                 hi[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v1);
             }
+#endif
         }
     }
     *reinterpret_cast<uint4*>(dec_row + swz(row, b * 32 + o)) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
@@ -1473,8 +1489,10 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
     const int stop = up.n > 1 ? min(end, first + per_part * N) : end;
     if (first < stop) {
         write_rows(fetch(first));
-        lds_sync();
-        stage(true);
+        if constexpr (!NV4) {
+            lds_sync();
+            stage(true);
+        }
         ahead = fetch(first + N);
     }
     for (int start = first; start < stop; start += N) {
@@ -1545,8 +1563,10 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
             else expand();
             if (start + N < stop) {
                 write_rows(ahead);
-                lds_sync();
-                stage(true);
+                if constexpr (!NV4) {
+                    lds_sync();
+                    stage(true);
+                }
                 ahead = fetch(start + 2 * N);
             }
         }
