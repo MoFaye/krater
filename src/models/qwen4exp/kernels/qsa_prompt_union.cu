@@ -167,49 +167,62 @@ __device__ __forceinline__ float bf_hi(unsigned w) { return __uint_as_float(w & 
 // and [16 + o, 16 + o + 8) with o = 0 or 8, straight from the pool into the FP16 tile row (r < 0: zeros). code x scale is
 // exact in FP16. K/V are stored rotated, so q arrives rotated and the caller turns the output back.
 constexpr int UNV4_ROWB = 144;
-__device__ __forceinline__ void nv4_decode16(const uint8_t* pool, long long r, int b, int o, uint16_t* dec_row, int row) {
-    unsigned lo[4] = {0u, 0u, 0u, 0u}, hi[4] = {0u, 0u, 0u, 0u};
+struct Nv4Packed {
+    uint32_t scales;
+    uint32_t codes[2];
+};
+
+__device__ __forceinline__ Nv4Packed nv4_load(const uint8_t* pool, long long r, int b, int o) {
+    Nv4Packed raw{};  // a masked row decodes to zeros
     if (r >= 0) {
         const uint8_t* blk = pool + (size_t) r * UNV4_ROWB + b * 18;
-        const uint32_t db = *reinterpret_cast<const uint16_t*>(blk);
-        uint32_t w[2];
-        __builtin_memcpy(w, blk + 2 + o, 8);
-        const __half2 sc = nv4_scale_pair(db);
-        const __half2 sl = __low2half2(sc), sh = __high2half2(sc);
+        raw.scales = *reinterpret_cast<const uint16_t*>(blk);
+        __builtin_memcpy(raw.codes, blk + 2 + o, 8);
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void nv4_expand16(const Nv4Packed& raw, int b, int o, uint16_t* dec_row, int row) {
+    unsigned lo[4], hi[4];
+    const __half2 sc = nv4_scale_pair(raw.scales);
+    const __half2 sl = __low2half2(sc), sh = __high2half2(sc);
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2; ++i) {
 #if defined(BASALT_HIP_GFX11)
-            const uint32_t wi = w[i];
-            const uint32_t even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, wi & 0x07070707u) | ((wi << 4) & 0x80808080u);
-            const uint32_t odd  = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (wi >> 4) & 0x07070707u) | (wi & 0x80808080u);
-            const uint32_t a0 = __builtin_amdgcn_perm(0u, even, 0x010C000Cu);
-            const uint32_t a1 = __builtin_amdgcn_perm(0u, even, 0x030C020Cu);
-            const uint32_t b0 = __builtin_amdgcn_perm(0u, odd,  0x010C000Cu);
-            const uint32_t b1 = __builtin_amdgcn_perm(0u, odd,  0x030C020Cu);
-            const __half2 vl0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
-            const __half2 vl1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sl);
-            const __half2 vh0 = __hmul2(*reinterpret_cast<const __half2*>(&b0), sh);
-            const __half2 vh1 = __hmul2(*reinterpret_cast<const __half2*>(&b1), sh);
-            lo[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vl0);
-            lo[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vl1);
-            hi[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vh0);
-            hi[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vh1);
+        const uint32_t wi = raw.codes[i];
+        const uint32_t even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, wi & 0x07070707u) | ((wi << 4) & 0x80808080u);
+        const uint32_t odd  = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (wi >> 4) & 0x07070707u) | (wi & 0x80808080u);
+        const uint32_t a0 = __builtin_amdgcn_perm(0u, even, 0x010C000Cu);
+        const uint32_t a1 = __builtin_amdgcn_perm(0u, even, 0x030C020Cu);
+        const uint32_t b0 = __builtin_amdgcn_perm(0u, odd,  0x010C000Cu);
+        const uint32_t b1 = __builtin_amdgcn_perm(0u, odd,  0x030C020Cu);
+        const __half2 vl0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
+        const __half2 vl1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sl);
+        const __half2 vh0 = __hmul2(*reinterpret_cast<const __half2*>(&b0), sh);
+        const __half2 vh1 = __hmul2(*reinterpret_cast<const __half2*>(&b1), sh);
+        lo[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vl0);
+        lo[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vl1);
+        hi[2 * i + 0] = *reinterpret_cast<const uint32_t*>(&vh0);
+        hi[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&vh1);
 #else
-            uint32_t d[4];
-            e2m1x8_f16x2(w[i], d);
+        uint32_t d[4];
+        e2m1x8_f16x2(raw.codes[i], d);
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const uint32_t a0 = __byte_perm(d[2 * j], d[2 * j + 1], 0x5410), a1 = __byte_perm(d[2 * j], d[2 * j + 1], 0x7632);
-                const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
-                const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sh);
-                lo[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v0);
-                hi[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v1);
-            }
-#endif
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t a0 = __byte_perm(d[2 * j], d[2 * j + 1], 0x5410), a1 = __byte_perm(d[2 * j], d[2 * j + 1], 0x7632);
+            const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&a0), sl);
+            const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&a1), sh);
+            lo[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v0);
+            hi[2 * i + j] = *reinterpret_cast<const uint32_t*>(&v1);
         }
+#endif
     }
     *reinterpret_cast<uint4*>(dec_row + swz(row, b * 32 + o)) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
     *reinterpret_cast<uint4*>(dec_row + swz(row, b * 32 + 16 + o)) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+}
+
+__device__ __forceinline__ void nv4_decode16(const uint8_t* pool, long long r, int b, int o, uint16_t* dec_row, int row) {
+    nv4_expand16(nv4_load(pool, r, b, o), b, o, dec_row, row);
 }
 #endif
 
@@ -1151,6 +1164,20 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                 id = b.id;
                 f.m = b.membership;
             }
+#if defined(__gfx1100__)
+            if constexpr (NV4) {
+                // With four cells per page, every row in this block shares one translation.
+                if (page_size == 4) {
+                    if (id >= 0) {
+                        const int base = (__ldg(p.page_table + id) * n_kv_heads + head) * 4;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r)
+                            if ((f.m >> (8 * r)) & 0xffu) f.row[r] = base + r;
+                    }
+                    return f;
+                }
+            }
+#endif
 #pragma unroll
             for (int r = 0; r < 4; ++r)
                 if (id >= 0 && ((f.m >> (8 * r)) & 0xffu)) {
@@ -1218,14 +1245,32 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
         }
     };
 #else
-    // NV4: nothing is staged, expand_nv4 decodes the stage's rows from the pool
+    // NV4 decodes the selected rows straight into the shared FP16 tile.
     auto expand_nv4 = [&](bool key) {
         if constexpr (NV4) {
             const uint8_t* pool = key ? p.k_q4 : p.v_q4;
+#if defined(__gfx1100__)
+            // Issue the four independent reads before expanding the first one.
+            // Limit the lifetime of the expanded values to one row at a time.
+            constexpr int stride = UTHREADS_GFX12 / 16;
+            static_assert(N % stride == 0);
+            const int row = t >> 4;
+            const int b = (t & 15) >> 1, o = (t & 1) * 8;
+            Nv4Packed bits[N / stride];
+#pragma unroll
+            for (int j = 0; j < N / stride; ++j) bits[j] = nv4_load(pool, s.rows[row + stride * j], b, o);
+#pragma unroll
+            for (int j = 0; j < N / stride; ++j) {
+                const int r = row + stride * j;
+                nv4_expand16(bits[j], b, o, s.c.dec + r * 256, r);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#else
             for (int i = t; i < N * 16; i += UTHREADS_GFX12) {
                 const int row = i >> 4, c = i & 15;
                 nv4_decode16(pool, s.rows[row], c >> 1, (c & 1) * 8, s.c.dec + row * 256, row);
             }
+#endif
             __syncthreads();
         }
     };
@@ -1478,6 +1523,40 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
 #else
     constexpr bool kReuseDec = false;
 #endif
+    // Two queries share a wave. Each half-wave owns eight of the 16 values
+    // needed for a WMMA step. Reuse the same FP16 fragments for every 32 keys.
+    // On gfx1100, keeping all 16 in registers spills. Storing five in LDS
+    // costs 10 KiB per workgroup and keeps the others in registers.
+#if defined(__gfx1100__)
+    constexpr bool kCacheQuery = NV4;
+#else
+    constexpr bool kCacheQuery = false;
+#endif
+    constexpr int kRegFragments = 11;
+    uint4 qreg[kRegFragments];
+    __shared__ uint4 qlds[16 - kRegFragments][UTHREADS_GFX12];
+    auto load_query = [&](int d) {
+        if (qi >= n_q) return make_uint4(0, 0, 0, 0);
+        const size_t at = q_row_base + d + l_half * 8;
+        if constexpr (BF) {
+            const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+            return make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
+                              pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
+        } else {
+            const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
+            const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
+            return make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
+        }
+    };
+    if constexpr (kCacheQuery) {
+#pragma unroll
+        for (int k = 0; k < kRegFragments; ++k) {
+            qreg[k] = load_query(k * 16);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+#pragma unroll
+        for (int k = kRegFragments; k < 16; ++k) qlds[k - kRegFragments][t] = load_query(k * 16);
+    }
     wmma_v8f32 acc[16];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1512,23 +1591,14 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                                          -INFINITY, -INFINITY, -INFINITY, -INFINITY};
         }
         if (mine) {
-            const int d_half_off = l_half * 8;
-#pragma unroll 1
+#pragma unroll (kCacheQuery ? 16 : 1)
             for (int k = 0; k < 16; ++k) {
                 const int d = k * 16;
-                uint4 qm = make_uint4(0, 0, 0, 0);
-                if (qi < n_q) {
-                    const size_t at = q_row_base + d + d_half_off;
-                    if constexpr (BF) {
-                        const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
-                        qm = make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
-                                        pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
-                    } else {
-                        const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
-                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
-                        qm = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
-                    }
-                }
+                uint4 qm;
+                if constexpr (kCacheQuery)
+                    qm = k < kRegFragments ? qreg[k] : qlds[k - kRegFragments][t];
+                else
+                    qm = load_query(d);
                 const uint4 qp = make_uint4(__shfl_xor_sync(0xffffffffu, qm.x, 16),
                                             __shfl_xor_sync(0xffffffffu, qm.y, 16),
                                             __shfl_xor_sync(0xffffffffu, qm.z, 16),
@@ -1546,6 +1616,7 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                     __builtin_memcpy(&kf16, kpair, 32);
                     score[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf16, qf16, score[n]);
                 }
+                if constexpr (kCacheQuery) __builtin_amdgcn_sched_barrier(0);
             }
 #pragma unroll
             for (int n = 0; n < N / 16; ++n) {
