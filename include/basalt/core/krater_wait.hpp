@@ -14,16 +14,18 @@ struct KraterWait {
     /// out with whatever asks the stream next: every cudaStreamQuery or cudaEventRecord ends a submission, and the card then stands still
     /// for 60 to 150 us between that one and the next, so a window wants one, at its end.
     void mark(cudaStream_t s, bool send = true);
-    /// Until that number is there (polled: the driver's own wait wakes the host late), or the stream's end without a mark.
+    /// Until that number is there (polled: the driver's own wait wakes the host late), or the marked event / stream's end without a spin mark.
     cudaError_t wait(cudaStream_t s);
-    bool marked() const { return set_; }
+    bool marked() const { return set_ || ev_set_; }
     KraterWait() = default;
+    ~KraterWait();
     KraterWait(const KraterWait&) = delete;
     KraterWait& operator=(const KraterWait&) = delete;
 private:
     unsigned* word_ = nullptr;
+    cudaEvent_t ev_ = nullptr;
     unsigned next_ = 0;
-    bool set_ = false, sent_ = false;
+    bool set_ = false, sent_ = false, ev_set_ = false;
 };
 
 }  // namespace basalt::core
