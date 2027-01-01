@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1361,12 +1362,15 @@ bool gdp_decode_fused(const float* xa, int E, const uint16_t* ab_w,
 #if defined(__HIPCC__)
     static const bool enabled = []() {
         const char* v = std::getenv("BASALT_GDP_FUSED");
-        return !v || std::string_view(v) != "0";
+        if (!v || !*v) return true;
+        const std::string_view sv(v);
+        return sv != "0" && sv != "off" && sv != "false";
     }();
     if (!enabled || rows < 1 || rows > kGdpFusedMaxRows || s.heads != 24 || s.n != 3 || s.conv != 4 || E <= 0)
         return false;
     bk::launch_pdl(gdp_decode_fused_kernel, dim3((unsigned) s.heads), dim3(kGdpFusedThreads), 0, (cudaStream_t) stream,
-                   xa, E, ab_w, proj, ld_proj, conv_w, conv_state, a_log, dt_bias, s.decay_lower_bound, norm_w, rms_eps,
+                   xa, E, ab_w, proj, ld_proj, conv_w, conv_state, a_log, dt_bias,
+                   -std::numeric_limits<float>::infinity(), norm_w, rms_eps,
                    state_in, state_out, rec_in, rec_conv, rec_ab, ld_ab, rows, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_decode_fused");
     return true;

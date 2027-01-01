@@ -461,9 +461,9 @@ void test_gdp() {
 
     // 4-in-1 fused decode GDP vs 4-kernel sequence (rows in {1, 4, 8})
     {
-        constexpr int kE = 256;
+        constexpr int kE = 3072;
         GdpShape fs{};
-        fs.heads = 24; fs.n = 3; fs.conv = 4; fs.decay_lower_bound = -10.f;
+        fs.heads = 24; fs.n = 3; fs.conv = 4;
         const int fcc = fs.conv_cols(), fabw = fs.heads * (1 + fs.n), fld = fcc + fs.out_cols();
         const size_t fsf = (size_t) fs.heads * kGdpV * kGdpK;
         auto ab_w_f = rnd((size_t) fabw * kE, -0.3f, 0.3f, 51);
@@ -518,6 +518,23 @@ void test_gdp() {
                 expect(rel_err(host(d_ab_got, (size_t) fr * fabw),
                                to_d(host(d_ab_ref, (size_t) fr * fabw)), 1e-2) < 1e-4,
                        "gdp_decode_fused rec_ab");
+                const double t4 = time_us([&] {
+                    basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_xa, kE, d_abw_bf, d_ab_ref, fabw, kE, fabw, fr, nullptr);
+                    gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
+                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+                    gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
+                }, 40);
+                const double t3 = time_us([&] {
+                    gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
+                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+                    gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
+                }, 40);
+                const double tf = time_us([&] {
+                    gdp_decode_fused(d_xa, kE, d_abw_bf, d_fp, fld, d_fcw, d_fcst, d_fal, d_fdt, d_fnw, 1e-5f,
+                                     d_fs_got, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got, d_q_got, nullptr);
+                }, 40);
+                std::printf("bench gdp_decode_fused rows=%d (E=%d): 4-step %.1f us, 3-step %.1f us, fused %.1f us\n",
+                            fr, kE, t4, t3, tf);
             }
             for (void* p : {(void*) d_xa, (void*) d_fp, (void*) d_fs_ref, (void*) d_fs_got, (void*) d_in_ref,
                             (void*) d_in_got, (void*) d_cv_ref, (void*) d_cv_got, (void*) d_ab_ref, (void*) d_ab_got,

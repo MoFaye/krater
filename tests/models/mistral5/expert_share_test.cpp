@@ -35,9 +35,10 @@ int main() {
     const DraftPolicy resident(8, 0.03, true, all_vram);
     const DraftPolicy partial(8, 0.03, true, partial_offload);
     const DraftPolicy spilled(8, 0.03, true, all_off_card);
-    check(near(resident.cost_ms(1), 1.0) && near(resident.cost_ms(2), 1.14),
+    // Krater defaults kResidentRow to 0.098 (RX 7900 XTX); blended at w = 0.25 * 2.5 = 0.625 -> 1.2555.
+    check(near(resident.cost_ms(1), 1.0) && near(resident.cost_ms(2), 1.098),
           "all-VRAM Mistral 5 starts with the resident cost shape");
-    check(near(partial.cost_ms(2), 1.27125) && partial.cost_ms(8) > resident.cost_ms(8),
+    check(near(partial.cost_ms(2), 1.2555) && partial.cost_ms(8) > resident.cost_ms(8),
           "partial offload blends the initial Mistral 5 cost shape toward the spilled prior");
     check(near(spilled.cost_ms(2), 1.35), "fully off-card Mistral 5 starts with the spilled cost shape");
 

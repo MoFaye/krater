@@ -732,6 +732,31 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     check(Q8 ? "sdsa_attend_q8_1" : "sdsa_attend");
 }
 
+bool idx_is_gfx103x_device() {
+#if defined(__HIPCC__)
+    static std::atomic<int> known[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+             std::string_view(prop.gcnArchName).rfind("gfx103", 0) == 0)
+                ? 1
+                : -1;
+        if (v < 0) (void) cudaGetLastError();
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
@@ -841,8 +866,9 @@ bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* p
                               int32_t* sel, void* stream) {
 #if defined(__HIPCC__)
     static const SdsaFilterMode mode = parse_sdsa_filter_mode(std::getenv("BASALT_SDSA_FILTER"));
+    // RDNA3 (gfx11xx) uses hardware FP16 WMMA in idx_scores_wmma_kernel rather than scalar-emulated mma_e4m3.
     if (!sdsa_filter_allows_rows(mode, rows) || heads != kIdxHeads || top_k != 2048 || max_keys < kFiltMinKeys ||
-        rows > kFiltMaxRows || !score_scratch || idx_is_gfx103x_device())
+        rows > kFiltMaxRows || !score_scratch || idx_is_gfx103x_device() || basalt::gpu::has_gfx11_wmma())
         return false;
     const int sample = max_keys >= 196608 ? 24576 : max_keys >= 65536 ? 16384 : 8192;
     const bool decode = rows <= kSdsaFilterDecodeMaxRows;
