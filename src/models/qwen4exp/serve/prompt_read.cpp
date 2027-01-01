@@ -492,6 +492,16 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (lend_small(p, want, e)) continue;
         if (!e.empty()) return false;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
+        // Krater: the short reads' small region must not keep a long read from buffers of its own (it would lend slots and
+        // refill them after every long prompt).  It goes back when they fit in its place; the next short read takes it again.
+        if (!keep_loan && p.own != nullptr && p.own_small && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
+            const basalt::core::OnDevice on_small(p.dev);
+            size_t free_s = 0, total_s = 0;
+            if (basalt::core::gpu_mem_info(&free_s, &total_s) != cudaSuccess) (void) cudaGetLastError();
+            else if (own_buffers_fit((uint64_t) free_s + p.own_bytes, own_floor_bytes(rt_.o.vram_reserve_mib, rt_.kOwnHeadroom),
+                                     basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want)))
+                free_own(p);
+        }
         // A read lends nothing when the card has room for its buffers of its own: its layout then sits outside the
         // cache, so no expert leaves its slot, nothing is refilled after the prompt and every window computes it
         // where it lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
