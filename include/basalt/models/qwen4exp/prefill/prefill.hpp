@@ -81,18 +81,20 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         df_taps_ = taps;
+        dmtp_taps_ = nullptr;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
-        set_dflash2_taps(taps, ld, rows, std::move(layers));
+        set_dflash2_taps(nullptr, ld, rows, std::move(layers));
+        dmtp_taps_ = taps;
     }
     /// The rows of a chunk of T the taps hold (its last ones).
-    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
+    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ || dmtp_taps_ ? std::min(T, df_rows_) : 0; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -240,7 +242,8 @@ private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    uint16_t* df_taps_ = nullptr;   // DFlash uses the mixed rows rounded to BF16
+    float* dmtp_taps_ = nullptr;    // DMTP keeps FP32
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;

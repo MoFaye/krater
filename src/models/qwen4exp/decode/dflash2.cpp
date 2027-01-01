@@ -38,23 +38,24 @@ namespace {
 
 constexpr int kGgmlQ8_0 = 8;
 
-// A lane's buffers: `rows` tap rows (a commit's rows), lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
-// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
-// V) rows kv_layers' layers take at once, or a draft's.
+// Both lanes need BF16 context activations. Only the decode lane (draft_rows > 0)
+// needs to pack FP32 taps and hold the draft's input, attention output and SwiGLU rows.
 struct LaneSize {
-    int64_t rows = 0, act = 0, kv = 0;
+    int64_t rows = 0, tap_bytes = 0, act = 0, kv = 0;
 };
 LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows) {
     const int64_t NT = (int64_t) c.targets.size(), AQ = (int64_t) c.n_head * c.head_dim;
     LaneSize z;
     z.rows = rows;
-    z.act = std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
+    z.tap_bytes = rows * NT * n_embd * (draft_rows ? 4 : 2);
+    z.act = draft_rows ? std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}))
+                       : rows * n_embd;
     z.kv = std::max(draft_rows, std::min((int64_t) c.layers * rows, (int64_t) Dflash2Drafter::kTapRows));
     return z;
 }
 uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z) {
-    const int64_t NT = (int64_t) c.targets.size(), KV = (int64_t) c.n_kv * c.head_dim;
-    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
+    const int64_t KV = (int64_t) c.n_kv * c.head_dim;
+    return (uint64_t) (z.tap_bytes + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
 }
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
@@ -513,9 +514,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         const LaneSize& z = zs[k];
         ln.rows = (int) z.rows;
         ln.kv_rows = (int) z.kv;
-        ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
+        void* taps = dev((size_t) z.tap_bytes, ok);
+        if (k == 0) window_taps_ = static_cast<float*>(taps);
+        else prompt_taps_ = static_cast<uint16_t*>(taps);
         // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
-        if (ok && cudaMemset(ln.taps, 0, (size_t) z.rows * NT * N * 4) != cudaSuccess) ok = false;
+        if (ok && cudaMemset(taps, 0, (size_t) z.tap_bytes) != cudaSuccess) ok = false;
         ln.act = dev((size_t) z.act * 2, ok);
         ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
@@ -808,13 +811,18 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     if (lane == 0) kr_df.stamp("commit: positions", s);
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
-    if (lane == 0) kr_df.stamp("commit: pack", s);
+    const void* fc_input = ln.act;
+    if (lane == 0) {
+        wg::pack(window_taps_ + (size_t) row0 * K, K, K, n, ln.act, s);
+        kr_df.stamp("commit: pack", s);
+    } else {
+        fc_input = prompt_taps_ + (size_t) row0 * K;
+    }
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
+        gemm(w, r, y, 1, K, fc_input, n, ln.ws, s, kernels::q8mma::Table::Fc);
     }
     if (lane == 0) kr_df.stamp("commit: fc", s);
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
@@ -887,7 +895,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         }
     cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
     const kernels::PdlScope pdl(true, true);
-    wg::pack(ln.taps, K, K, T, ln.act, s);
+    wg::pack(window_taps_, K, K, T, ln.act, s);
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
