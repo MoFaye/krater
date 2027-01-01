@@ -181,7 +181,7 @@ private:
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    uint8_t* w_ = nullptr;   // aligned projections in their device formats
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
