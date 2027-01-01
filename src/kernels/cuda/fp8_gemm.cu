@@ -495,8 +495,9 @@ bool use_wide_hc_tile(const Fp8A8Gemm& g) {
 
 // Qwen4 HC down has only 256 output rows. Long prompts provide enough work
 // for 128x128 tiles, reusing each input across twice as many output columns.
+// A full 16384-token chunk is 256 groups: at 133 registers 240 fit on the card and the last 16 ran on their own.
 template <int Mode, int Tile = 64>
-__global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
+__global__ BASALT_GFX1100_12_WAVES __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
     const uint8_t* __restrict__ x, const float* __restrict__ xs,
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
     int rows, int k, int tokens,
@@ -783,7 +784,7 @@ __global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
         for (int k0 = 0; k0 < k; k0 += 32) {
             unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
             unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
-            __syncthreads();
+            gfx1100::lds_barrier();
             if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
 #pragma unroll
             for (int ks = 0; ks < 32; ks += 16) {
@@ -796,7 +797,7 @@ __global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
                     acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[mi][1]);
                 }
             }
-            __syncthreads();
+            gfx1100::lds_barrier();
         }
         float sc_w[2];
         int gr_c[2];
