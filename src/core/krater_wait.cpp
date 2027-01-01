@@ -12,10 +12,30 @@
 
 namespace basalt::core {
 
+KraterWait::~KraterWait() {
+    if (ev_ != nullptr) (void) cudaEventDestroy(ev_);
+    if (word_ != nullptr) (void) cudaFreeHost(word_);
+}
+
 void KraterWait::mark(cudaStream_t s, bool send) {
     static const bool on = [] { const char* v = std::getenv("BASALT_KRATER_SPIN"); return v == nullptr || std::atoi(v) != 0; }();
     set_ = false;
-    if (!on) return;
+    ev_set_ = false;
+    if (!on) {
+        if (ev_ == nullptr) {
+            if (cudaEventCreateWithFlags(&ev_, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ev_ = nullptr;
+                return;
+            }
+        }
+        if (cudaEventRecord(ev_, s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        ev_set_ = true;
+        return;
+    }
     if (word_ == nullptr) {
         if (cudaMallocHost((void**) &word_, 64) != cudaSuccess) { (void) cudaGetLastError(); word_ = nullptr; return; }
         *word_ = 0;
@@ -27,6 +47,10 @@ void KraterWait::mark(cudaStream_t s, bool send) {
 }
 
 cudaError_t KraterWait::wait(cudaStream_t s) {
+    if (ev_set_) {
+        ev_set_ = false;
+        return cudaEventSynchronize(ev_);
+    }
     if (!set_) return cudaStreamSynchronize(s);
     set_ = false;
     if (!sent_ && *(volatile unsigned*) word_ != next_) (void) cudaStreamQuery(s);
