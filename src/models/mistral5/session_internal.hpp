@@ -154,6 +154,7 @@ public:
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     bool draws_drafts() const override { return ds_.drawn; }
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
