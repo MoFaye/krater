@@ -81,7 +81,7 @@ class TextPrompt(unittest.TestCase):
         self.assertTrue(tokens_known(prompt))
 
     def test_clip_bound_includes_multibyte_text_and_tail_without_tokenizing(self):
-        for text, nbytes in (("abc", 3), ("🌙", 4)):
+        for text, nbytes in (("abc", 3), ("🌙", 4), ("ä" + "a" * 100, 102)):
             with self.subTest(text=text):
                 prompt = PromptText(ByteTokenizer(), text, tail=text[-1], clip=True)
                 ctx = CTX_SLACK + nbytes + 400

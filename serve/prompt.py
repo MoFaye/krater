@@ -106,9 +106,15 @@ class PromptText:
         """Can the engine still lower the reply cap when it counts this text prompt?"""
         if not self.clip:
             return False
-        # At most one token per UTF-8 byte before BPE merges. Bound the whole rendered
-        # text (including the tail) without encoding it a second time in Python.
-        upper = self.n if self.n is not None else len(self.text) * (1 if self.text.isascii() else 4)
+        # At most one token per UTF-8 byte before BPE merges. Use the exact UTF-8 byte length
+        # (cached) so non-ASCII prompts (e.g. German umlauts) are not over-bounded by 4x.
+        if self.n is not None:
+            upper = self.n
+        else:
+            upper = getattr(self, "_utf8_len", None)
+            if upper is None:
+                upper = len(self.text) if self.text.isascii() else len(self.text.encode("utf-8"))
+                self._utf8_len = upper
         return upper + CTX_SLACK + max_new > ctx
 
     def settle(self, n: int, max_new: int, ctx: int) -> int:
