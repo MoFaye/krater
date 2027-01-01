@@ -123,6 +123,9 @@ __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restric
 // streams (rows c * N + d of w_up), so the FP32 gate rows stay in registers.  Every gate value is one m16n8k16 chain
 // over k in order from zero, the chain cuBLAS runs for this product, and the mix is gr_mix_r_kernel's arithmetic.
 constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3, UM_KT = LR / UM_BK;
+// gfx11 FP8 unpacks a single stage into padded FP16 rows.
+constexpr int UM_F8_STRIDE = UM_BK + 8;
+constexpr int UM_F8_SMEM = (UM_BM + UM_BN) * UM_F8_STRIDE * sizeof(uint16_t);
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
 
@@ -693,13 +696,16 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         }
         return;
     } else {
-        // RDNA3 (gfx11): 512B LDS E4M3 -> FP16 LUT + prefetched loads + native FP16 WMMA v1
+        // RDNA3 (gfx11): prefetched E4M3 tiles and native FP16 WMMA v1
         extern __shared__ __align__(16) uint8_t um_smem_b[];
-        __shared__ uint16_t s_e4m3_f16[256];
-        constexpr int SA_STRIDE = 40; // 32 _Float16 + 8 pad = 80B (16B aligned, avoids bank conflicts)
+        constexpr int SA_STRIDE = UM_F8_STRIDE;
         _Float16* sa = reinterpret_cast<_Float16*>(um_smem_b);
         _Float16* sb = sa + UM_BM * SA_STRIDE;
         const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#if defined(__gfx1100__)
+        using basalt::kernels::gfx1100::unpack_e4m3;
+#else
+        __shared__ uint16_t s_e4m3_f16[256];
         {
             const uint32_t b = (uint32_t) tid;
             const uint32_t s = (b & 0x80u) << 8;
@@ -710,7 +716,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 : static_cast<uint16_t>(s | kSub[em]);
         }
         __syncthreads();
-        auto lut_unpack = [&](uint4 v, uint16_t* dst) {
+        auto unpack_e4m3 = [&](uint4 v, uint16_t* dst) {
             const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
             uint32_t out[8];
 #pragma unroll
@@ -726,6 +732,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             reinterpret_cast<uint4*>(dst)[0] = make_uint4(out[0], out[1], out[2], out[3]);
             reinterpret_cast<uint4*>(dst)[1] = make_uint4(out[4], out[5], out[6], out[7]);
         };
+#endif
         const int wm = warp & 3, wn = warp >> 2;
         const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
         const int d0 = (int) blockIdx.x * UM_BD;
@@ -749,8 +756,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         if (LR > 0) load_tile(0, va, vb);
 #pragma unroll 1
         for (int kt = 0; kt < LR; kt += 32) {
-            lut_unpack(va, reinterpret_cast<uint16_t*>(sa + load_row * SA_STRIDE + load_ch * 16));
-            lut_unpack(vb, reinterpret_cast<uint16_t*>(sb + load_row * SA_STRIDE + load_ch * 16));
+            unpack_e4m3(va, reinterpret_cast<uint16_t*>(sa + load_row * SA_STRIDE + load_ch * 16));
+            unpack_e4m3(vb, reinterpret_cast<uint16_t*>(sb + load_row * SA_STRIDE + load_ch * 16));
             __syncthreads();
             if (kt + 32 < LR) load_tile(kt + 32, va, vb);
 #pragma unroll
@@ -1102,10 +1109,8 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             uint32_t o[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const __nv_fp8x2_storage_t lo2 = __nv_cvt_float2_to_fp8x2(
-                    make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
-                const __nv_fp8x2_storage_t hi2 = __nv_cvt_float2_to_fp8x2(
-                    make_float2(v[p][h * 4 + 2] * inv, v[p][h * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+                const auto lo2 = basalt::kernels::gfx1100::pack_e4m3(make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv));
+                const auto hi2 = basalt::kernels::gfx1100::pack_e4m3(make_float2(v[p][h * 4 + 2] * inv, v[p][h * 4 + 3] * inv));
                 o[h] = (uint32_t) lo2 | ((uint32_t) hi2 << 16);
             }
             *reinterpret_cast<uint2*>(xq + t * D + (int64_t) c * N + i * 8) = make_uint2(o[0], o[1]);
@@ -1663,6 +1668,7 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     const size_t um_q_smem = []() -> size_t {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
         int dev = 0; cudaGetDevice(&dev); cudaDeviceProp p{}; cudaGetDeviceProperties(&p, dev);
+        if (F8 && std::strncmp(p.gcnArchName, "gfx1100", 7) == 0) return UM_F8_SMEM;
         if (p.major == 12 || ((p.major == 11 || (p.major == 10 && p.minor >= 3)) && !F8)) return (size_t) (UM_BM + UM_BN) * 72;
 #endif
         return UM_SMEM;

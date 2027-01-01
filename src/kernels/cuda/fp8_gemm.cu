@@ -5,12 +5,14 @@
 #include "basalt/gpu/runtime.hpp"
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
+#include "basalt/kernels/fp8_gfx1100.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/silu.cuh"
 #include "../../prefill/krater_gemm.cuh"
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -483,8 +485,18 @@ static bool fp8_has_wmma() {
     return cached != 0;
 }
 
-template <int Mode>
-__global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
+bool use_wide_hc_tile(const Fp8A8Gemm& g) {
+    if (g.rows != 256 || g.k != 8192 || g.tokens < 8192) return false;
+    int device = 0;
+    cudaDeviceProp prop{};
+    return cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+           std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
+}
+
+// Qwen4 HC down has only 256 output rows. Long prompts provide enough work
+// for 128x128 tiles, reusing each input across twice as many output columns.
+template <int Mode, int Tile = 64>
+__global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
     const uint8_t* __restrict__ x, const float* __restrict__ xs,
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
     int rows, int k, int tokens,
@@ -648,19 +660,29 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
     }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     using fp8_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    static_assert(Tile == 64 || (Tile == 128 && Mode == 1));
     const int out_rows = (Mode == 2) ? (rows / 2) : rows;
-    const int m0 = (int) blockIdx.y * 64;
-    const int n0 = (int) blockIdx.x * ((Mode == 2) ? 32 : 64);
+    const int m0 = (int) blockIdx.y * Tile;
+    const int n0 = (int) blockIdx.x * ((Mode == 2) ? 32 : Tile);
 
-    alignas(16) __shared__ _Float16 sa[64][40];
-    alignas(16) __shared__ _Float16 sw[64][40];
+    alignas(16) __shared__ _Float16 sa[Tile][40];
+    alignas(16) __shared__ _Float16 sw[Tile][40];
     __shared__ uint16_t s_e4m3_f16[256];
 
     const int tid = (int) threadIdx.x;
-    s_e4m3_f16[tid]       = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(tid));
-    s_e4m3_f16[tid + 128] = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(tid + 128));
-    __syncthreads();
-    auto lut_unpack = [&](uint4 v, uint16_t* dst) {
+#if defined(__gfx1100__)
+    if constexpr (Tile == 64)
+#endif
+    {
+#pragma unroll
+        for (int i = tid; i < 256; i += Tile * 2)
+            s_e4m3_f16[i] = fp8_e4m3_to_f16_bits(static_cast<uint8_t>(i));
+        __syncthreads();
+    }
+    auto unpack = [&](uint4 v, uint16_t* dst) {
+#if defined(__gfx1100__)
+        if constexpr (Tile == 128) return gfx1100::unpack_e4m3(v, dst);
+#endif
         const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
         uint32_t out[8];
 #pragma unroll
@@ -701,8 +723,8 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
         uint4 vx, vw;
         if (k > 0) load_tile(0, vx, vw);
         for (int k0 = 0; k0 < k; k0 += 32) {
-            lut_unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
-            lut_unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
+            unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
+            unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
             __syncthreads();
             if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
 #pragma unroll
@@ -743,12 +765,10 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
             }
         }
     } else {
-        const int wm = warp >> 1;
-        const int wn = warp & 1;
-        fp8_v8f32 acc[2][2] = {
-            { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} },
-            { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} }
-        };
+        // Two wave groups along M. Each wave computes 32 columns and Tile/2 rows.
+        constexpr int MT = Tile / 32;
+        const int wm = warp / MT, wn = warp % MT;
+        fp8_v8f32 acc[MT][2] = {};
         const int gt = m0 + load_r;
         const int gr = n0 + load_r;
         auto load_tile = [&](int k0, uint4& vx, uint4& vw) {
@@ -761,20 +781,20 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
         uint4 vx, vw;
         if (k > 0) load_tile(0, vx, vw);
         for (int k0 = 0; k0 < k; k0 += 32) {
-            lut_unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
-            lut_unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
+            unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
+            unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
             __syncthreads();
             if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
 #pragma unroll
             for (int ks = 0; ks < 32; ks += 16) {
-                const fp8_v16f16 a0 = *reinterpret_cast<const fp8_v16f16*>(&sa[wm * 32 + 0  + l_row][ks]);
-                const fp8_v16f16 a1 = *reinterpret_cast<const fp8_v16f16*>(&sa[wm * 32 + 16 + l_row][ks]);
                 const fp8_v16f16 b0 = *reinterpret_cast<const fp8_v16f16*>(&sw[wn * 32 + 0  + l_row][ks]);
                 const fp8_v16f16 b1 = *reinterpret_cast<const fp8_v16f16*>(&sw[wn * 32 + 16 + l_row][ks]);
-                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
-                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
-                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
-                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+                    const auto a = *reinterpret_cast<const fp8_v16f16*>(&sa[wm * (Tile / 2) + mi * 16 + l_row][ks]);
+                    acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[mi][0]);
+                    acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[mi][1]);
+                }
             }
             __syncthreads();
         }
@@ -786,10 +806,10 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
             sc_w[nj] = (gr_c[nj] < out_rows) ? f32_from_bf16(ws[gr_c[nj]]) : 0.0f;
         }
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int gt_o = m0 + wm * 32 + mi * 16 + d_half + 2 * i;
+                const int gt_o = m0 + wm * (Tile / 2) + mi * 16 + d_half + 2 * i;
                 if (gt_o >= tokens) continue;
                 const float sc_x = xs[gt_o];
                 const float bt = (Mode == 3) ? beta[gt_o] : 0.0f;
@@ -866,7 +886,11 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
         if (cudaGetLastError() != cudaSuccess) { basalt::log::error("basalt", "krater gemm failed"); std::abort(); }
         return;
     }
-    if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
+    if (use_wide_hc_tile(g)) {
+        const dim3 grid(g.rows / 128, (g.tokens + 127) / 128);
+        fp8_a8_gemm_wmma_kernel<1, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
+    } else if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);

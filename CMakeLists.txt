@@ -3350,6 +3350,13 @@ if(BUILD_TESTING)
   endif()
 
   if(BASALT_BACKEND STREQUAL "HIP" AND BASALT_MODEL_QWEN4EXP)
+    basalt_mark_hip_sources(tests/kernels/hip_fp8_pair_parity.cu)
+    add_executable(hip_fp8_pair_parity tests/kernels/hip_fp8_pair_parity.cu)
+    target_include_directories(hip_fp8_pair_parity PRIVATE include)
+    target_link_libraries(hip_fp8_pair_parity PRIVATE fp8_tma ${_gpu_runtime_target})
+    basalt_gpu_test(NAME hip_fp8_pair_parity COMMAND hip_fp8_pair_parity)
+    set_tests_properties(hip_fp8_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
