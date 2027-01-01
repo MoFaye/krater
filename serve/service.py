@@ -1908,7 +1908,8 @@ class Service:
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding). A text prompt the
                         # engine may clip learns its cap, and so its budget, from the engine's count (below).
-                        if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
+                        if thinking and not budget_ready and not (
+                                isinstance(ids, PromptText) and ids.may_clip(max_new, self.engine.max_context)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
