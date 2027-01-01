@@ -1659,6 +1659,9 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
         l = fmaf(l, al, bl);
 
         // 8-bit P V (M = dim, N = query row l16, K = key): 64 native 16x16x16 s8 x u8 WMMAs
+        auto finite_scale = [](uint16_t bits) -> float {
+            return (bits & 0x7c00u) == 0x7c00u ? 0.0f : h2f(bits);
+        };
         const int8_t* const v_base = v_s + lh * 8 * HD + l16;
 #pragma unroll
         for (int grp = 0; grp < G4; ++grp) {
@@ -1674,8 +1677,8 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                     const int k0 = ks16 * 16 + lh + 4 * j;
                     const int k1 = k0 + 2;
 #endif
-                    const float p0 = __low2float(ph[ks16][j]) * h2f(vs_s[k0 * G4 + grp]);
-                    const float p1 = __high2float(ph[ks16][j]) * h2f(vs_s[k1 * G4 + grp]);
+                    const float p0 = __low2float(ph[ks16][j]) * finite_scale(vs_s[k0 * G4 + grp]);
+                    const float p1 = __high2float(ph[ks16][j]) * finite_scale(vs_s[k1 * G4 + grp]);
                     rm = fmaxf(rm, fmaxf(p0, p1));
                 }
             }
@@ -1693,10 +1696,10 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 for (int j = 0; j < 2; ++j) {
                     const int k0 = ks16 * 16 + lh * 8 + 2 * j;
                     const int k2 = k0 + 4;
-                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j]) * h2f(vs_s[k0 * G4 + grp]) * inv_f))) << (j * 16);
-                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j]) * h2f(vs_s[(k0 + 1) * G4 + grp]) * inv_f))) << (j * 16 + 8);
-                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j + 2]) * h2f(vs_s[k2 * G4 + grp]) * inv_f))) << (j * 16);
-                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j + 2]) * h2f(vs_s[(k2 + 1) * G4 + grp]) * inv_f))) << (j * 16 + 8);
+                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j]) * finite_scale(vs_s[k0 * G4 + grp]) * inv_f))) << (j * 16);
+                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j]) * finite_scale(vs_s[(k0 + 1) * G4 + grp]) * inv_f))) << (j * 16 + 8);
+                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j + 2]) * finite_scale(vs_s[k2 * G4 + grp]) * inv_f))) << (j * 16);
+                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j + 2]) * finite_scale(vs_s[(k2 + 1) * G4 + grp]) * inv_f))) << (j * 16 + 8);
                 }
                 vb_p[ks16] = {(int) q0, (int) q1};
             }
@@ -1709,10 +1712,10 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
                 for (int j = 0; j < 2; ++j) {
                     const int k0 = ks16 * 16 + lh + 4 * j;
                     const int k2 = k0 + 8;
-                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j]) * h2f(vs_s[k0 * G4 + grp]) * inv_f))) << (j * 16);
-                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j]) * h2f(vs_s[(k0 + 2) * G4 + grp]) * inv_f))) << (j * 16 + 8);
-                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j + 2]) * h2f(vs_s[k2 * G4 + grp]) * inv_f))) << (j * 16);
-                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j + 2]) * h2f(vs_s[(k2 + 2) * G4 + grp]) * inv_f))) << (j * 16 + 8);
+                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j]) * finite_scale(vs_s[k0 * G4 + grp]) * inv_f))) << (j * 16);
+                    q0 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j]) * finite_scale(vs_s[(k0 + 2) * G4 + grp]) * inv_f))) << (j * 16 + 8);
+                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__low2float(ph[ks16][j + 2]) * finite_scale(vs_s[k2 * G4 + grp]) * inv_f))) << (j * 16);
+                    q1 |= (uint32_t) min(255, max(0, __float2int_rn(__high2float(ph[ks16][j + 2]) * finite_scale(vs_s[(k2 + 2) * G4 + grp]) * inv_f))) << (j * 16 + 8);
                 }
                 const uint32_t pq0 = __shfl_xor(q0, 16, 32);
                 const uint32_t pq1 = __shfl_xor(q1, 16, 32);

@@ -88,12 +88,16 @@ def totals_write_file(path: str | Path, totals: dict) -> None:
     for key in ("cost_input_per_million", "cost_output_per_million",
                 "cost_cache_write_per_million", "cost_cache_hit_per_million", "cost_usd"):
         if key in totals:
-            data[key] = totals[key]
+            v = totals[key]
+            if v is None and key in ("cost_cache_write_per_million", "cost_cache_hit_per_million"):
+                data[key] = None
+            else:
+                data[key] = v if _finite_number(v) else 0
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, indent=2, allow_nan=False)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -119,23 +123,29 @@ def totals_cost(totals: dict, in_per_million=0, out_per_million=0,
     """The prices applied to the counts, in US dollars. A prompt splits into cache-write (new tokens)
     and cache-hit (reused tokens), each at its own rate. A cache rate left as None takes the plain
     input price — an API priced without prompt caching."""
-    given = totals.get("prompt", 0) or 0
-    held = min(totals.get("reused", 0) or 0, given)
-    plain = float(in_per_million or 0)
-    write = plain if cache_write_per_million is None else float(cache_write_per_million or 0)
-    read = plain if cache_hit_per_million is None else float(cache_hit_per_million or 0)
-    return ((given - held) * write + held * read
-            + (totals.get("written", 0) or 0) * float(out_per_million or 0)) / 1e6
+    given = totals.get("prompt", 0)
+    given = given if _finite_number(given) else 0
+    reused = totals.get("reused", 0)
+    reused = reused if _finite_number(reused) else 0
+    held = min(reused, given)
+    written = totals.get("written", 0)
+    written = written if _finite_number(written) else 0
+    plain = float(in_per_million) if _finite_number(in_per_million) else 0.0
+    write = plain if cache_write_per_million is None else (float(cache_write_per_million) if _finite_number(cache_write_per_million) else 0.0)
+    read = plain if cache_hit_per_million is None else (float(cache_hit_per_million) if _finite_number(cache_hit_per_million) else 0.0)
+    out_rate = float(out_per_million) if _finite_number(out_per_million) else 0.0
+    usd = ((given - held) * write + held * read + written * out_rate) / 1e6
+    return usd if math.isfinite(usd) else 0.0
 
 
 def totals_with_cost(totals: dict, in_per_million=0, out_per_million=0,
                      cache_write_per_million=None, cache_hit_per_million=None) -> dict:
     """Add the prices and computed cost to a copy of totals for the /metrics response."""
-    plain = in_per_million or 0
+    plain = in_per_million if _finite_number(in_per_million) else 0
     totals["cost_input_per_million"] = plain
-    totals["cost_output_per_million"] = out_per_million or 0
-    totals["cost_cache_write_per_million"] = plain if cache_write_per_million is None else cache_write_per_million
-    totals["cost_cache_hit_per_million"] = plain if cache_hit_per_million is None else cache_hit_per_million
+    totals["cost_output_per_million"] = out_per_million if _finite_number(out_per_million) else 0
+    totals["cost_cache_write_per_million"] = plain if cache_write_per_million is None else (cache_write_per_million if _finite_number(cache_write_per_million) else 0)
+    totals["cost_cache_hit_per_million"] = plain if cache_hit_per_million is None else (cache_hit_per_million if _finite_number(cache_hit_per_million) else 0)
     totals["cost_usd"] = round(totals_cost(totals, in_per_million, out_per_million,
                                            cache_write_per_million, cache_hit_per_million), 4)
     return totals

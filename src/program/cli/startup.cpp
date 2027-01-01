@@ -5,6 +5,7 @@
 
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
+#include "basalt/gpu/hip_policy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/memory.hpp"
@@ -133,7 +134,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
 #if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
     // Krater: the HIP runtime on Windows keeps freed card memory (3 GB seen after two prompts) and only gives it to takes
     // of a like size; the next ones then come from host memory. 0: freed memory goes back to the driver at once.
-    if (!std::getenv("GPU_RESOURCE_CACHE_SIZE")) basalt::platform::set_env("GPU_RESOURCE_CACHE_SIZE", "0");
+    if (const char* cache_mib = basalt::gpu::hip_resource_cache_default(true, std::getenv("GPU_RESOURCE_CACHE_SIZE")))
+        basalt::platform::set_env("GPU_RESOURCE_CACHE_SIZE", cache_mib);
 #endif
     program::PackIdentity identity;
     if (const auto code = find_model(argc, argv, adapter, identity)) return *code;

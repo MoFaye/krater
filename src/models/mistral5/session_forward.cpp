@@ -32,21 +32,22 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-// Fused 4-in-1 GDP kernel launches 1 CTA/head (24 CTAs) and loops serially over rows.
-// On 96-CU RDNA3 it beats the 3-kernel path at rows == 1 (12.5 vs 15.2 us) and loses for rows >= 2
-// where the parallel 3-kernel path fills the GPU and reuses the router-piggybacked [a|b] product.
+// Fused 4-in-1 GDP kernel launches 1 CTA/head (24 CTAs) with 8-lane row reductions (different FP32
+// association order than the 32-lane gdp_scan / gdp_commit path). Keep opt-in off by default to preserve
+// bitwise decode identity across solo, speculative, batched, and replayed windows; opt in with
+// BASALT_GDP_FUSED=1 (rows==1: 12.5 vs 15.2 us on 96-CU gfx1100) or BASALT_GDP_FUSED=all|N.
 int gdp_fused_max_rows() {
 #if defined(BASALT_BACKEND_HIP)
     static const int limit = []() -> int {
         const char* v = std::getenv("BASALT_GDP_FUSED");
-        if (!v || !*v) return 1;
+        if (!v || !*v) return 0;
         const std::string_view sv(v);
         if (sv == "0" || sv == "off" || sv == "false") return 0;
         if (sv == "all") return 8;
         char* end = nullptr;
         const long n = std::strtol(v, &end, 10);
         if (end && end != v && *end == '\0') return (int) std::clamp<long>(n, 0, 8);
-        return 1;
+        return 0;
     }();
     return limit;
 #else

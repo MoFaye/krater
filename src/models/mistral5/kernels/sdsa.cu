@@ -895,9 +895,12 @@ bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* p
     const bool overflow_impossible = (int64_t) per_split >= split_keys;
 
     // Never call hipStreamSynchronize inside stream capture (HIP graphs).
+    auto require_ok = [](cudaError_t e, const char* what) {
+        if (e != cudaSuccess) throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+    };
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing =
-        (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+    require_ok(cudaStreamIsCapturing(st, &cap_status), "idx_scores_topk_filtered stream capture query");
+    const bool capturing = cap_status != cudaStreamCaptureStatusNone;
     if (capturing && !overflow_impossible) return false;
 
     if (decode) {
@@ -929,11 +932,9 @@ bool idx_scores_topk_filtered(const float* qf, const float* qw, const int32_t* p
     if (overflow_impossible) return true;
 
     uint32_t h_ov = 0u;
-    if (cudaMemcpyAsync(&h_ov, overflow, sizeof(h_ov), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
+    require_ok(cudaMemcpyAsync(&h_ov, overflow, sizeof(h_ov), cudaMemcpyDeviceToHost, st),
+               "idx_scores_topk_filtered overflow copy");
+    require_ok(cudaStreamSynchronize(st), "idx_scores_topk_filtered overflow sync");
     return h_ov == 0u;
 #else
     (void) qf; (void) qw; (void) pos; (void) rows; (void) heads; (void) top_k; (void) c;

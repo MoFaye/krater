@@ -485,22 +485,25 @@ void test_gdp() {
         for (int fr : {1, 4, 8}) {
             auto f_xa = rnd((size_t) fr * kE, -0.5f, 0.5f, 60 + fr);
             auto f_proj = rnd((size_t) fr * fld, -0.5f, 0.5f, 70 + fr);
-            float *d_xa = dev(f_xa), *d_fp = dev(f_proj), *d_fs_ref = dev(f_s0), *d_fs_got = dev(f_s0);
+            float *d_xa = dev(f_xa), *d_fp = dev(f_proj), *d_fs0 = dev(f_s0);
+            float *d_fs_ref = zeros<float>(fsf), *d_fs_got = zeros<float>(fsf);
             float *d_in_ref = zeros<float>((size_t) fr * fcc), *d_in_got = zeros<float>((size_t) fr * fcc);
             float *d_cv_ref = zeros<float>((size_t) fr * fcc), *d_cv_got = zeros<float>((size_t) fr * fcc);
+            float *d_ab_raw = zeros<float>((size_t) fr * fabw);
             float *d_ab_ref = zeros<float>((size_t) fr * fabw), *d_ab_got = zeros<float>((size_t) fr * fabw);
             float *d_go_ref = zeros<float>((size_t) fr * fs.out_cols());
             float *d_y_ref = zeros<float>((size_t) fr * fs.out_cols()), *d_y_got = zeros<float>((size_t) fr * fs.out_cols());
             const size_t fq_b = (size_t) fr * fs.out_cols() / 32 * 36;
             uint8_t *d_q_ref = zeros<uint8_t>(fq_b), *d_q_got = zeros<uint8_t>(fq_b);
 
-            basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_xa, kE, d_abw_bf, d_ab_ref, fabw, kE, fabw, fr, nullptr);
+            basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_xa, kE, d_abw_bf, d_ab_raw, fabw, kE, fabw, fr, nullptr);
+            cudaMemcpy(d_ab_ref, d_ab_raw, (size_t) fr * fabw * sizeof(float), cudaMemcpyDeviceToDevice);
             gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
-            gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+            gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs0, d_fs_ref, fr, fs, d_go_ref, nullptr);
             gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
 
             const bool ran = gdp_decode_fused(d_xa, kE, d_abw_bf, d_fp, fld, d_fcw, d_fcst, d_fal, d_fdt, d_fnw, 1e-5f,
-                                              d_fs_got, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got,
+                                              d_fs0, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got,
                                               d_q_got, nullptr);
             if (ran) {
                 cudaDeviceSynchronize();
@@ -518,27 +521,36 @@ void test_gdp() {
                 expect(rel_err(host(d_ab_got, (size_t) fr * fabw),
                                to_d(host(d_ab_ref, (size_t) fr * fabw)), 1e-2) < 1e-4,
                        "gdp_decode_fused rec_ab");
+                // Verify quantized q8_1 output (36 bytes/block: 2B fp16 d, 2B fp16 s, 32x int8 qs)
+                const auto qref = host(d_q_ref, fq_b), qgot = host(d_q_got, fq_b);
+                int max_qdiff = 0;
+                for (size_t blk = 0; blk < fq_b; blk += 36)
+                    for (size_t j = 4; j < 36; ++j)
+                        max_qdiff = std::max(max_qdiff, std::abs((int) (int8_t) qgot[blk + j] - (int) (int8_t) qref[blk + j]));
+                expect(max_qdiff <= 1, "gdp_decode_fused q8_1 parity");
                 const double t4 = time_us([&] {
                     basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_xa, kE, d_abw_bf, d_ab_ref, fabw, kE, fabw, fr, nullptr);
                     gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
-                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs0, d_fs_ref, fr, fs, d_go_ref, nullptr);
                     gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
                 }, 40);
                 const double t3 = time_us([&] {
+                    cudaMemcpyAsync(d_ab_ref, d_ab_raw, (size_t) fr * fabw * sizeof(float), cudaMemcpyDeviceToDevice, nullptr);
                     gdp_conv_prep(d_fp, fld, d_fcw, d_fcst, fr, fs, d_cv_ref, d_in_ref, d_ab_ref, fabw, d_fal, d_fdt, nullptr);
-                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs_ref, d_fs_ref, fr, fs, d_go_ref, nullptr);
+                    gdp_scan(d_cv_ref, d_ab_ref, fabw, d_fs0, d_fs_ref, fr, fs, d_go_ref, nullptr);
                     gdp_gate_norm(d_go_ref, d_fp + fcc, fld, d_fnw, 1e-5f, fr, fs, d_y_ref, d_q_ref, nullptr);
                 }, 40);
                 const double tf = time_us([&] {
                     gdp_decode_fused(d_xa, kE, d_abw_bf, d_fp, fld, d_fcw, d_fcst, d_fal, d_fdt, d_fnw, 1e-5f,
-                                     d_fs_got, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got, d_q_got, nullptr);
+                                     d_fs0, d_fs_got, d_in_got, d_cv_got, d_ab_got, fabw, fr, fs, d_y_got, d_q_got, nullptr);
                 }, 40);
                 std::printf("bench gdp_decode_fused rows=%d (E=%d): 4-step %.1f us, 3-step %.1f us, fused %.1f us\n",
                             fr, kE, t4, t3, tf);
             }
-            for (void* p : {(void*) d_xa, (void*) d_fp, (void*) d_fs_ref, (void*) d_fs_got, (void*) d_in_ref,
-                            (void*) d_in_got, (void*) d_cv_ref, (void*) d_cv_got, (void*) d_ab_ref, (void*) d_ab_got,
-                            (void*) d_go_ref, (void*) d_y_ref, (void*) d_y_got, (void*) d_q_ref, (void*) d_q_got})
+            for (void* p : {(void*) d_xa, (void*) d_fp, (void*) d_fs0, (void*) d_fs_ref, (void*) d_fs_got,
+                            (void*) d_in_ref, (void*) d_in_got, (void*) d_cv_ref, (void*) d_cv_got, (void*) d_ab_raw,
+                            (void*) d_ab_ref, (void*) d_ab_got, (void*) d_go_ref, (void*) d_y_ref, (void*) d_y_got,
+                            (void*) d_q_ref, (void*) d_q_got})
                 cudaFree(p);
         }
         for (void* p : {(void*) d_abw_bf, (void*) d_fcw, (void*) d_fcst, (void*) d_fal, (void*) d_fdt, (void*) d_fnw})

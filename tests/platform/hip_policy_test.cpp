@@ -57,8 +57,9 @@ int main() {
     // a 48 GB card and the read buffers of 0.55, 2.17 and 3.19 GiB its log named
     check(kept_after({563, 2222, 3267}, 48 * 1024 / 8) == 563 + 2222 + 3267, "the runtime's own limit keeps every read's buffers");
     const char* mib = hip_resource_cache_default(true, nullptr);
+    check(mib != nullptr && std::strcmp(mib, "0") == 0, "Krater defaults Windows GPU_RESOURCE_CACHE_SIZE to 0");
     check(mib != nullptr && kept_after({563, 2222, 3267}, std::atoll(mib)) == 0, "the engine's limit keeps none of them");
-    check(mib != nullptr && kept_after({8, 8, 64}, std::atoll(mib)) == 72, "small blocks are still kept for reuse");
+    check(mib != nullptr && kept_after({8, 8, 64}, std::atoll(mib)) == 0, "small blocks are also returned immediately");
     check(hip_resource_cache_default(true, "4096") == nullptr, "the user's limit wins");
     check(hip_resource_cache_default(false, nullptr) == nullptr, "Linux has no such cache to bound");
 
