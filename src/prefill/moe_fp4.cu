@@ -1349,6 +1349,18 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
 struct WRaw64 { uint32_t w0[2]; uint32_t w1[2]; uint8_t sc[2]; bool valid[2]; };
 #if defined(BASALT_HIP_GFX11)
 
+// Eight E2M1 codes to FP16, four per permute: the FP16 image of every code has a zero low byte. Bitwise e2m1_pair_to_f16x2,
+// negative zero included. Activations pair adjacent nibbles; a weight byte holds two values eight columns apart.
+template <bool Weights>
+__device__ __forceinline__ void e2m1x8_to_f16_gfx11(uint32_t w, uint32_t* a, uint32_t* b) {
+    const uint32_t even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, w & 0x07070707u) | ((w << 4) & 0x80808080u);
+    const uint32_t odd = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (w >> 4) & 0x07070707u) | (w & 0x80808080u);
+    a[0] = __builtin_amdgcn_perm(odd, even, Weights ? 0x010C000Cu : 0x040C000Cu);
+    a[1] = __builtin_amdgcn_perm(odd, even, Weights ? 0x030C020Cu : 0x050C010Cu);
+    b[0] = __builtin_amdgcn_perm(odd, even, Weights ? 0x050C040Cu : 0x060C020Cu);
+    b[1] = __builtin_amdgcn_perm(odd, even, Weights ? 0x070C060Cu : 0x070C030Cu);
+}
+
 __device__ __forceinline__ void store_act_tile_128_gfx11(_Float16 (&sa)[128][64], const ActRaw& r, int tid) {
     const int lr0 = tid >> 2;
     const int s   = tid & 3;
@@ -1362,18 +1374,9 @@ __device__ __forceinline__ void store_act_tile_128_gfx11(_Float16 (&sa)[128][64]
             const _Float16 sc = ue4m3_to_f16(r.sc[p]);
             const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
             const uint32_t w0 = r.packed[p].x, w1 = r.packed[p].y;
-            uint32_t u0[4] = {
-                e2m1_pair_to_f16x2(w0 & 15u, (w0 >> 4) & 15u),
-                e2m1_pair_to_f16x2((w0 >> 8) & 15u, (w0 >> 12) & 15u),
-                e2m1_pair_to_f16x2((w0 >> 16) & 15u, (w0 >> 20) & 15u),
-                e2m1_pair_to_f16x2((w0 >> 24) & 15u, w0 >> 28)
-            };
-            uint32_t u1[4] = {
-                e2m1_pair_to_f16x2(w1 & 15u, (w1 >> 4) & 15u),
-                e2m1_pair_to_f16x2((w1 >> 8) & 15u, (w1 >> 12) & 15u),
-                e2m1_pair_to_f16x2((w1 >> 16) & 15u, (w1 >> 20) & 15u),
-                e2m1_pair_to_f16x2((w1 >> 24) & 15u, w1 >> 28)
-            };
+            uint32_t u0[4], u1[4];
+            e2m1x8_to_f16_gfx11<false>(w0, u0, u0 + 2);
+            e2m1x8_to_f16_gfx11<false>(w1, u1, u1 + 2);
             v8f16 q0, q1;
             __builtin_memcpy(&q0, u0, 16);
             __builtin_memcpy(&q1, u1, 16);
@@ -1400,18 +1403,9 @@ __device__ __forceinline__ void store_w_tile_128_256t_gfx11(_Float16 (&sw)[128][
             const _Float16 sc = ue4m3_to_f16(r.sc[p]);
             const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
             const uint32_t w0 = r.w0[p], w1 = r.w1[p];
-            uint32_t u0[4] = {
-                e2m1_pair_to_f16x2(w0 & 15u, (w0 >> 8) & 15u),
-                e2m1_pair_to_f16x2((w0 >> 16) & 15u, (w0 >> 24) & 15u),
-                e2m1_pair_to_f16x2(w1 & 15u, (w1 >> 8) & 15u),
-                e2m1_pair_to_f16x2((w1 >> 16) & 15u, (w1 >> 24) & 15u)
-            };
-            uint32_t u1[4] = {
-                e2m1_pair_to_f16x2((w0 >> 4) & 15u, (w0 >> 12) & 15u),
-                e2m1_pair_to_f16x2((w0 >> 20) & 15u, w0 >> 28),
-                e2m1_pair_to_f16x2((w1 >> 4) & 15u, (w1 >> 12) & 15u),
-                e2m1_pair_to_f16x2((w1 >> 20) & 15u, w1 >> 28)
-            };
+            uint32_t u0[4], u1[4];
+            e2m1x8_to_f16_gfx11<true>(w0, u0, u1);
+            e2m1x8_to_f16_gfx11<true>(w1, u0 + 2, u1 + 2);
             v8f16 q0, q1;
             __builtin_memcpy(&q0, u0, 16);
             __builtin_memcpy(&q1, u1, 16);
