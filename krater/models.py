@@ -1,6 +1,6 @@
 """Download the models Krater was tuned on, build its drafters, check every file and write krater/config.json.
 
-    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer-official] [glimmer] [qwen4-uncensored]
+    .venv\\Scripts\\python.exe krater\\models.py qwen4 [mistral] [glimmer-official] [glimmer-stq] [glimmer] [qwen4-uncensored]
         [--models DIR]      where the model files go (default: models\\ in this repository)
         [--port 8085]       port written to the config
         [--no-hash]         skip the SHA-256 checks of files that are already there
@@ -29,6 +29,9 @@ PACKS = {
     "glimmer-official": ("jesdga/Muse-Glimmer-1.5-Basalt", "cc9927ff66a17699b784c3840ca2537e61a841d3",
                          "Muse-Glimmer-1.5-30B-NVFP4.basalt", 19307681408,
                          "81e22de281e86879333edc91f5a0b1c9e0bbd98c58f9a6da013921260cab385e"),
+    "glimmer-stq": ("florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt", "22c14a8dfce4b619308b1623782a3b3e0906342d",
+                    "Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt", 16449457670,
+                    "fe98f7c78d2a61eb1adf5f296472741af2b61e3b7bf3ca89992d68fcf751536a"),
     # the uncensored version keeps the plain name, so that existing setups find their file and presets again
     "glimmer": ("L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt", "7a76cb63845bf6b93fea1a45476dec3cf44d18c1",
                 "Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt", 19307681320,
@@ -65,6 +68,8 @@ PRESETS = {   # what is served from which file; "-busy" leaves more VRAM to a de
     "mistral": {"mistral5-nano-128k": {**K128, "stall-seconds": 300}, "mistral5-nano-256k": {**K256, "stall-seconds": 300}},
     "glimmer-official": {"glimmer-official-128k": {**K128, **GLIMMER_OFFICIAL},
                          "glimmer-official-256k": {**K256, **GLIMMER_OFFICIAL}},
+    "glimmer-stq": {"glimmer-stq-128k": {**K128, **GLIMMER_OFFICIAL},
+                    "glimmer-stq-256k": {**K256, **GLIMMER_OFFICIAL}},
     "glimmer": {"glimmer-128k": {**K128, **GLIMMER}, "glimmer-256k": {**K256, **GLIMMER}},
     "qwen4-uncensored": {"qwen4-uncensored-128k": {"kv": "int8", **K128}, "qwen4-uncensored-256k": {"kv": "nvfp4", **K256}},
 }

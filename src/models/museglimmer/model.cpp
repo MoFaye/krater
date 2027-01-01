@@ -450,13 +450,27 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 // Krater: the matrices from the pack's planes to strips of 16 rows, in place through one buffer that is gone
-// before the caches are made, and the factors of the products' FP16 inputs.
+// before the caches are made, and the factors of the products' FP16 inputs. On STQ packs, stripes the NVFP4
+// LM head, DFlash-2 drafter, and any all-NVFP4 layers while leaving STQ_PAIR1 weights untouched.
 bool MuseGlimmerModel::stripe(std::string& err) {
     namespace wg = basalt::kernels::wgemm;
     const char* e = std::getenv("BASALT_KRATER_STRIPS");
-    if ((e && e[0] == '0') || cut_.split() || pack_.has_stq || !prompt_g11_here() || !wg::strips_here()) return true;
+    if ((e && e[0] == '0') || cut_.split() || !prompt_g11_here() || !wg::strips_here()) return true;
+    // On STQ packs, stripe head + drafter only when all transformer layers are STQ; mixed STQ+NVFP4 layer packs
+    // execute NVFP4 projections through fp4d planar prompt paths (mx_ == false) and must keep planar weights.
+    if (pack_.has_stq) {
+        for (const LayerWeights& w : layers_) {
+            if (w.qgkv.w || w.o.w || w.gate.w || w.up.w || w.down.w) return true;
+        }
+    }
     std::vector<const Mat*> all = {&head_};
-    for (const LayerWeights& w : layers_) all.insert(all.end(), {&w.qgkv, &w.o, &w.gate, &w.up, &w.down});
+    for (const LayerWeights& w : layers_) {
+        if (w.qgkv.w) all.push_back(&w.qgkv);
+        if (w.o.w) all.push_back(&w.o);
+        if (w.gate.w) all.push_back(&w.gate);
+        if (w.up.w) all.push_back(&w.up);
+        if (w.down.w) all.push_back(&w.down);
+    }
     if (draft_) {
         for (const Mat& m : draft_->fc) all.push_back(&m);
         for (const DraftLayer& L : draft_->layers) all.insert(all.end(), {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down});
@@ -474,9 +488,13 @@ bool MuseGlimmerModel::stripe(std::string& err) {
         return below(65000.f, most * std::sqrt((float) E));
     };
     for (LayerWeights& w : layers_) {
-        float s = 0.f;
-        ok = ok && cudaMemcpy(&s, w.in_down, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        w.f_attn = normed(w.attn_norm), w.f_ffn = normed(w.ffn_norm), w.f_down = below(65504.f / 1024.f, s * 6.f * 448.f);
+        if (w.qgkv.w) w.f_attn = normed(w.attn_norm);
+        if (w.gate.w) w.f_ffn = normed(w.ffn_norm);
+        if (w.down.w && w.in_down) {
+            float s = 0.f;
+            ok = ok && cudaMemcpy(&s, w.in_down, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            w.f_down = below(65504.f / 1024.f, s * 6.f * 448.f);
+        }
     }
     if (draft_) draft_->f_hidden = normed(draft_->hidden_norm), draft_->f_norm = normed(draft_->norm);
     if (!ok) {
@@ -488,7 +506,7 @@ bool MuseGlimmerModel::stripe(std::string& err) {
     // head's 722 MiB went to the prompt path's 483 and the KV pool lost the rest).  A larger matrix goes in parts, last rows
     // first: a row's strip bytes (9 K / 16) lie past the codes (K / 2) of every row before it, and the scales are all in the buffer.
     namespace np = basalt::kernels::nvfp4p;
-    const uint64_t room_b = PromptPath::bytes(pack_.geo, has_drafter(), false);
+    const uint64_t room_b = PromptPath::bytes(pack_.geo, has_drafter(), pack_.has_stq);
     for (const Mat* m : all)
         if ((uint64_t) m->rows * m->K / 16 + 64 * m->K > room_b) return true;   // no pack has such a matrix
     uint8_t* room = nullptr;

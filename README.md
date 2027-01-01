@@ -20,7 +20,7 @@ Forked from [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [
 
 ## Features
 
-- **Native RDNA 3 kernels:** WMMA implementations of attention, dense and expert layers, output head and vision encoder for `gfx1100`.
+- **Native RDNA 3 kernels:** WMMA implementations of attention, dense (NVFP4 and STQ-Trellis PAIR1) and expert layers, output head and vision encoder for `gfx1100`.
 - **Speculative decoding:** tuned DFlash 2 and MTP/EAGLE-3 drafters, enabled by default.
 - **Hybrid GPU and CPU inference:** runs the 95B Mistral 5 Nano on a 24 GB card, with the remaining experts in system RAM.
 - **OpenAI and Anthropic APIs:** streaming, tool calls, reasoning levels and images, plus a built-in web chat.
@@ -39,9 +39,10 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 | | llama.cpp | 34 | 800 | 31.8 s |
 | Muse Glimmer 1.5 30B | **Krater** | **149** | **1,617** | **14.9 s** |
 | | llama.cpp | 73 ¹ | 1,012 | 24.9 s |
+| Muse Glimmer 1.5 30B STQ (3.50 bpw) | **Krater** | **102** | **1,055** | **22.8 s** |
 | Muse Glimmer 1.5 30B Heretic | **Krater** | **152** | **1,616** | **14.9 s** |
 
-Qwen4 and Mistral 5 Nano were measured on January 1, 2027 with `krater\bench.py` (Muse Glimmer rows: December 30, 2026). Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.
+Qwen4, Mistral 5 Nano and Muse Glimmer STQ were measured on January 1, 2027 with `krater\bench.py` (Muse Glimmer NVFP4 rows: December 30, 2026). Muse Glimmer STQ uses 2.7 GiB less VRAM (`13.7 GiB` weights); per the [pack card](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) (417-conversation BF16 evaluation), it reduces KL divergence by 28.2% vs Meta's NVFP4 (`0.0353` vs `0.0491`). Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.
 
 ¹ Measured with the Heretic model on a different set of tasks, so it cannot be divided into the Krater figure. On that set, an earlier Krater version reached 108 tok/s (1.5x).
 
@@ -111,6 +112,7 @@ To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater
 | Qwen4-35B-A3B | `qwen4` | `qwen4-128k`, `qwen4-256k` | [NVFP4](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | 35 GB | Apache-2.0 |
 | Mistral 5 Nano 95B-A7B | `mistral` | `mistral5-nano-128k`, `mistral5-nano-256k` | [MXFP4](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | 60 GB | [Mistral 5 Ecosystem](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) |
 | Muse Glimmer 1.5 30B | `glimmer-official` | `glimmer-official-128k`, `glimmer-official-256k` | [NVFP4](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | 20 GB | Apache-2.0, [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/USAGE_POLICY.md) |
+| Muse Glimmer 1.5 30B STQ (higher quality, −2.7 GiB VRAM) | `glimmer-stq` | `glimmer-stq-128k`, `glimmer-stq-256k` | [STQ 3.50 bpw](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) | 16 GB | Apache-2.0, [usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/USAGE_POLICY.md) |
 | Muse Glimmer 1.5 30B Heretic (uncensored) | `glimmer` | `glimmer-128k`, `glimmer-256k` | [NVFP4](https://huggingface.co/L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt) | 20 GB | Apache-2.0 |
 | Qwen4-35B-A3B Heretic v3 (uncensored) | `qwen4-uncensored` | `qwen4-uncensored-128k`, `qwen4-uncensored-256k` | [NVFP4](https://huggingface.co/Delamain21/Qwen4-35B-A3B-Uncensored-Heretic-v3-NVFP4-Basalt) | 45 GB | Apache-2.0 |
 
@@ -147,7 +149,7 @@ The other pages in `docs/` are inherited from Caldera and Basalt and may not app
 - [spark.cu](https://github.com/andginja/spark.cu) (MIT): EAGLE-3 drafter for Mistral 5 Nano
 - [Valinor](https://github.com/chaples55/Avalon-TP) (MIT): column layout for Mistral 5 Nano's expert matrices
 - DFlash 2 drafters by [dari-ai](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent), [quant-mind](https://huggingface.co/quant-mind/Qwen4-35B-A3B-Dflash2-Uncensored-Agent) and [omkardamame](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v3)
-- Model packs by [jesdga](https://huggingface.co/jesdga), [L3Digital](https://huggingface.co/L3Digital) and [Delamain21](https://huggingface.co/Delamain21)
+- Model packs by [jesdga](https://huggingface.co/jesdga), [L3Digital](https://huggingface.co/L3Digital), [Delamain21](https://huggingface.co/Delamain21) and [florian862-art](https://huggingface.co/florian862-art)
 
 ## License
 

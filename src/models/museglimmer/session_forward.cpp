@@ -128,7 +128,8 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     stage_time(nullptr, stream_);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
-    if (m_.striped()) wg::norm_pack_f16(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, m_.layer(0).f_attn, stream_);
+    const bool l0_f16 = m_.striped() && !m_.layer(0).stq_qgkv.blob;
+    if (l0_f16) wg::norm_pack_f16(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, m_.layer(0).f_attn, stream_);
     else wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     stage_time("a embedding", stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
@@ -175,7 +176,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
-        a.act_f16 = f16;
+        a.act_f16 = f16 && !w.stq_o.blob;
         a.tree = p.tree;
         if (w.stq_o.blob) {
             a.stq_suh = w.stq_o.suh();
@@ -190,7 +191,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         stage_time("f o", st);
         // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st, f16 ? w.f_ffn : 0.0f);
+        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st,
+                      (f16 && !w.stq_gate.blob) ? w.f_ffn : 0.0f);
         stage_time("g add_norm", st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -220,7 +222,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
-            if (f16) fe.act_f = m_.layer(l + 1).f_attn;
+            if (f16 && !m_.layer(l + 1).stq_qgkv.blob) fe.act_f = m_.layer(l + 1).f_attn;
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }

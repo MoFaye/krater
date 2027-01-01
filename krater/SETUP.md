@@ -43,7 +43,7 @@ Add `--models E:\models` to store them elsewhere, and use the same option every 
 - downloads the pinned versions from Hugging Face and checks their SHA-256,
 - **Qwen4:** averages three public DFlash 2 drafters (0.34 / 0.33 / 0.33) and writes `...-krater.basalt`, the pack with that drafter. The downloaded original can be deleted afterwards,
 - **Mistral:** blends the pack's MTP block half and half with an EAGLE-3 fine-tune and writes `...basalt.mtp` beside the pack. Keep the two files together and do not rename them,
-- **Muse Glimmer:** `glimmer-official` is Meta's release, `glimmer` the uncensored Heretic version. Both are complete packs with their drafter and can be installed side by side.
+- **Muse Glimmer:** `glimmer-official` is Meta's NVFP4 release, `glimmer-stq` the STQ 3.50 bpw (Attn 4.00 bpw) pack (−2.7 GiB VRAM; −28.2% BF16 KLD vs NVFP4 per the pack's 417-conversation eval), and `glimmer` the uncensored Heretic NVFP4 version. All three are complete packs with their drafter and can be installed side by side.
 - The script then writes `krater\config.json` with a preset for every model it finds. Running it again replaces that file.
 
 An interrupted download continues when you run the command again.
@@ -71,6 +71,7 @@ Expected results on the [benchmark system](../docs/krater/benchmarks.md#setup), 
 | `qwen4-128k` | 365 to 385 tokens/s | about 8,150 tokens/s |
 | `mistral5-nano-128k` | 155 to 170 tokens/s | about 4,650 tokens/s |
 | `glimmer-official-128k`, `glimmer-128k` | 140 to 160 tokens/s | about 1,600 tokens/s |
+| `glimmer-stq-128k` | 98 to 108 tokens/s | about 1,055 tokens/s |
 
 Stop the server with `powershell -ExecutionPolicy Bypass -File krater\stop.ps1`. It saves open conversations first. After ten idle minutes the model leaves the video memory by itself.
 

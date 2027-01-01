@@ -306,8 +306,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        const bool stq_g11 = !mx_ && prompt_g11_here() && m.pack().has_stq && !m.cut().split();
         // the prompt path's last layer gives nothing but its keys and values: no logits, no tap after it
-        const bool last = mx_ && l + 1 == g.n_layers && kTapLayers[kTaps - 1] < l;
+        const bool last = (mx_ || stq_g11) && l + 1 == g.n_layers && kTapLayers[kTaps - 1] < l;
         if (mx_) prompt_g11_rows(w.qgkv.w, w.qgkv.scale, QG, last ? 2 * qd : 0, last ? 2 * kd : QG, E, reinterpret_cast<const uint16_t*>(tmp_),
                                  f_attn_[(size_t) l], rows, qg_, QG, st, m.striped());
         else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
@@ -327,8 +328,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        // (tmp_, mlp_ and wb_, side by side, hold nothing during the FP16 path's attention)
-        const bool tiled = mx_ && attn_prompt_g11(a, rows, tmp_, idle_, st);
+        // (tmp_, mlp_ and wb_, side by side, hold nothing during the FP16 and STQ paths' attention)
+        const bool tiled = (mx_ || stq_g11) && attn_prompt_g11(a, rows, tmp_, idle_, st);
         if (!tiled) attn_prompt(a, rows, st);
         stage_time(tiled ? s.window > 0 ? "L attn window g11" : "L attn global g11" : s.window > 0 ? "L attn window old" : "L attn global old", st);
         if (mx_) {   // qp_ (the queries) is spent

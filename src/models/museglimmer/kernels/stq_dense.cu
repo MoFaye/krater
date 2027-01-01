@@ -6,6 +6,9 @@
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/kernels/stq_pair1_g11.cuh"
+#endif
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -302,6 +305,15 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
 }
 
 void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+#if defined(BASALT_BACKEND_HIP)
+    if (basalt::kernels::stq_g11::available()) {
+        basalt::kernels::stq_g11::DenseRowsArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.K, a.rows, a.T, a.n, a.n_mat,
+                                                   a.mult, a.mask0, a.mask1, a.n1, a.mult1, a.mask0_1, a.mask1_1};
+        basalt::kernels::stq_g11::launch_dense_rows(ga, st);
+        check_cuda("stq_dense_g11");
+        return;
+    }
+#endif
     if (a.T >= 9) {
         launch_dense_ws(a, st);
         check_cuda("stq_dense_ws");
