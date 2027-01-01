@@ -156,10 +156,22 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const bool batch = !segs_.empty();
     int64_t lab = 0;
     float* ab = gdp_ab(w, b, window, lab);
-    if (!ab_done) bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
-    STAGE("gdp down");
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+    if (window && !batch) {
+        float* in = rec_in_ + (size_t) b.state * kRows * cc;
+        float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+        if (gdp_decode_fused(w.xa, E, b.gdp.ab.w, w.proj, P, b.gdp.conv, cst, b.gdp.a_log, b.gdp.dt_bias, b.gdp.norm,
+                             g_.rms_eps, st, gs_win_ + (size_t) b.state * sf, in, conv, ab, abw, rows, s, w.gn,
+                             prompt_rows(rows) ? nullptr : w.xq, stream_)) {
+            STAGE("gdp gate");
+            mx8(w, b.gdp.out, w.gn, rows, w.upd, prompt_rows(rows));
+            STAGE("gdp out");
+            return;
+        }
+    }
+    if (!ab_done) bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    STAGE("gdp down");
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,

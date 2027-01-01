@@ -1849,6 +1849,11 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
                           $<TARGET_FILE:protocol_test>)
   set_tests_properties(protocol_test PROPERTIES TIMEOUT 60)
+  if(BASALT_MODEL_MISTRAL5)
+    add_executable(gdp_fused_test tests/models/mistral5/gdp_fused_test.cpp)
+    target_link_libraries(gdp_fused_test PRIVATE warnings)
+    basalt_cpu_test(NAME gdp_fused_test COMMAND gdp_fused_test)
+  endif()
   # the two flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
   # as for version_flag_test); the Linux run covers the flags for every platform
   if(NOT WIN32)
