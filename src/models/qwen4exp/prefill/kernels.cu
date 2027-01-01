@@ -1,5 +1,6 @@
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/fp8_gfx1100.cuh"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
