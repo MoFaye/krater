@@ -12,6 +12,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <string>
 
@@ -117,8 +119,21 @@ void Verifier::order_after_commit(bool solo) {
     if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
 }
 
-// The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
-// blocks that claim them one at a time (the next window's finisher claims what is left).
+// The 32-block grid leaves space for concurrent drafts. On Linux gfx1100 the commit
+// normally runs after the draft. Give the state replay enough blocks to fill the GPU.
+static int commit_grid([[maybe_unused]] int device) {
+#if defined(BASALT_BACKEND_HIP) && defined(__linux__)
+    const char* e = std::getenv("BASALT_KRATER_COMMIT");
+    hipDeviceProp_t props{};
+    if ((!e || std::atoi(e) != 0) && hipGetDeviceProperties(&props, device) == hipSuccess &&
+        std::strncmp(props.gcnArchName, "gfx1100", 7) == 0)
+        return 384;
+#endif
+    return kCommitBlocks;
+}
+
+// The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items.
+// Blocks claim them one at a time and the next window's finisher claims what is left.
 bool Verifier::capture_commit(std::string& err) {
     cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
     bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
@@ -130,6 +145,7 @@ bool Verifier::capture_commit(std::string& err) {
     const int64_t ID = g.idx_key_dim, MT = max_t_;
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
+    const int blocks = commit_grid(device_);
     if (cudaStreamBeginCapture(cm_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -163,7 +179,7 @@ bool Verifier::capture_commit(std::string& err) {
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
-            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
+            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, blocks);
         }
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
     } catch (const std::exception& e) {
