@@ -86,6 +86,17 @@ Muse Glimmer 1.5 30B, official NVFP4 pack, one task each:
 
 The prose and code tasks produced different text after the change. The strip layout alone cut their time per round by about 20 %.
 
+## Later updates (Windows 11, RX 7900 XTX)
+
+Verified on the same Windows 11 / RX 7900 XTX setup after merging the Qwen4 / HIP community PRs and porting lossless Caldera & Basalt fixes/optimizations (fixed greedy + 25K/70K needle retrieval suite, zero quality loss):
+
+| Model / Preset | Prompt length | Prompt (tok/s) | TTFT | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `qwen4-128k` (INT8 KV) | 26,044 | 8,109–8,226 | 3.17–3.21 s | 4/4 greedy SHAs bit-exact, 100% needle retrieval |
+| `qwen4-128k` (INT8 KV) | 69,574 | 7,846–7,870 | 8.84–8.87 s | 100% needle retrieval |
+| `qwen4-nvfp4-128k` (NVFP4 KV) | 26,044 | 8,159–8,190 | 3.18–3.20 s | +600 MiB free VRAM vs INT8 KV; DFlash 2 lane-1 halved to 68 MiB |
+| `mistral5-nano-128k` | 24,787 | 4,839–4,850 (server) / 4,683–4,699 (client) | 5.28–5.29 s | Mean greedy decode 169.1 tok/s (+3.9% vs 162.7 tok/s baseline); `rows=1` fused GDP 12.5 µs vs 15.2–19.7 µs |
+
 ## Prompt processing
 
 Prompt of about 25K tokens:

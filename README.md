@@ -41,7 +41,7 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 | | llama.cpp | 73 ¹ | 1,012 | 24.9 s |
 | Muse Glimmer 1.5 30B Heretic | **Krater** | **152** | **1,616** | **14.9 s** |
 
-The Krater rows were measured on December 30, 2026 with `krater\bench.py`. Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.
+The Krater rows were measured on December 30, 2026 with `krater\bench.py`. Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset. Subsequent updates raised Qwen4 26K prompt speed to ~8,100–8,200 tok/s (70K at ~7,850 tok/s) and Mistral 5 Nano 25K prompt speed to ~4,850 tok/s (see [benchmarks](docs/krater/benchmarks.md)).
 
 ¹ Measured with the Heretic model on a different set of tasks, so it cannot be divided into the Krater figure. On that set, an earlier Krater version reached 108 tok/s (1.5x).
 
@@ -98,15 +98,11 @@ powershell -ExecutionPolicy Bypass -File krater\start.ps1
 
 Open `http://127.0.0.1:8085` for the web chat. Close other programs that use the GPU before the model loads: Qwen4 reaches full speed only when all of its experts fit in VRAM.
 
-<<<<<<< HEAD
 To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater/SETUP.md) covers each step and troubleshooting.
 
-**Coding agents:** open the repository and ask the agent to read [AGENTS.md](AGENTS.md) and set up Krater.
-=======
-> **Process commit on Windows:** The HIP runtime keeps freed GPU memory for reuse, up to an eighth of the card's, and Windows counts it as the process's commit. Caldera sets `GPU_RESOURCE_CACHE_SIZE=256` (MiB) when the variable is unset, so that the buffers of a long prompt are given back after it; set the variable to choose another limit.
+> **Process commit on Windows:** The HIP runtime keeps freed GPU memory for reuse, and Windows counts it toward the process commit. Krater sets `GPU_RESOURCE_CACHE_SIZE=0` when the variable is unset so long-prompt buffers are released immediately; set the variable to choose another limit (in MiB).
 
-See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) for full build flags, CLI options, and API usage.
->>>>>>> dd80091 (hip: no virtual memory before HIP 7.14 on Linux, and a bounded cache of freed memory on Windows (#136))
+**Coding agents:** open the repository and ask the agent to read [AGENTS.md](AGENTS.md) and set up Krater.
 
 ## Models
 

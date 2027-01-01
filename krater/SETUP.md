@@ -68,8 +68,8 @@ Expected results on the [benchmark system](../docs/krater/benchmarks.md#setup), 
 
 | Model | Writing, average | Reading about 25k tokens |
 | :-- | --: | --: |
-| `qwen4-128k` | 350 to 380 tokens/s | about 7,200 tokens/s |
-| `mistral5-nano-128k` | 150 to 170 tokens/s | about 4,400 tokens/s |
+| `qwen4-128k` | 350 to 380 tokens/s | about 7,200 to 8,200 tokens/s |
+| `mistral5-nano-128k` | 150 to 175 tokens/s | about 4,400 to 4,850 tokens/s |
 | `glimmer-official-128k`, `glimmer-128k` | 140 to 160 tokens/s | about 1,600 tokens/s |
 
 Stop the server with `powershell -ExecutionPolicy Bypass -File krater\stop.ps1`. It saves open conversations first. After ten idle minutes the model leaves the video memory by itself.

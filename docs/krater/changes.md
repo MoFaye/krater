@@ -13,6 +13,9 @@ Krater is based on Caldera commit `b1a4e80`.
 - **Muse Glimmer weight layout:** at load, the NVFP4 matrices are rearranged in place into strips of 16 rows that a kernel reads front to back, and activations are FP16 instead of BF16. This takes about 0.15 s and no additional VRAM afterwards.
 - **Muse Glimmer copy windows:** long stretches of copied text, such as an edited file, are verified 32 tokens at a time, also inside tool calls. Every token is still checked against the grammar.
 - **Muse Glimmer at long context:** from 65,536 tokens on, the attention splits a row's keys into up to 72 slices with rounded lengths, which spreads the work more evenly across the GPU. The last slice can be shorter.
+- **Qwen4 decode, prefill & NVFP4 KV:** fused post-RMSNorm/head-RMSNorm/RoPE/KV-store, batched SwiGLU+Q8_1 and expert down-reduce, WMMA `qsa_prompt_union` with compile-time `PART` split on `gfx1100`, single-buffer DFlash 2 lane-1 staging (halving lane-1 VRAM to 68 MiB), and direct FP16 WMMA NVFP4 KV attention.
+- **Mistral 5 Nano RDNA 3 / RDNA 4 tuning:** off-card expert share prior in `DraftPolicy` for partial GPU/RAM offload, 4-in-1 fused GDP decode gated to `rows == 1` by default (12.5 µs vs 15.2–19.7 µs on 96-CU `gfx1100`, keeping the parallel 3-kernel path + router-piggybacked `[a|b]` for speculative windows `rows >= 2`), and exact sampled-threshold filtered SDSA indexer for RDNA 4 (`gfx12xx`, keeping hardware FP16 WMMA `idx_scores_wmma_kernel` on RDNA 3).
+- **Zero-spin Windows wait & exact UTF-8 prompt sizing:** eliminates the 200 µs CPU busy-spin on Windows while keeping low-latency wake-ups, and caches exact UTF-8 byte lengths for non-ASCII prompts.
 
 ## Fixes
 
@@ -21,6 +24,8 @@ Krater is based on Caldera commit `b1a4e80`.
 - **Crash in Mistral 5 Nano with several images in one message:** experts could move between GPU and CPU while a prompt was still being read, and the request failed. They now keep their places until the prompt is finished.
 - **Slow prompts above about 100K tokens in Mistral 5 Nano:** the largest work buffer could end up in system RAM although the card had room. The chunk size now follows the memory that is really available on the card, with a retry in smaller chunks.
 - **Slow wake-ups while waiting for the GPU on Windows:** replaced by a custom wait.
+- **Multi-slot sampled DFlash 2 decoding (Basalt #2284):** per-physical-slot proposal banks (`kBatchSlots + 1`) and drawn-row binding prevent cross-slot proposal contamination during concurrent sampled requests, and propagate GPU wait errors cleanly.
+- **Stability & platform hardening (Caldera #113, #131, #135, #136, BOM config):** Linux HIP `< 7.14` VMM guard, INT8 KV group-scale overflow/non-finite guard, idle KV slot disk streaming when the RAM tier is off, non-finite count filtering in totals, and UTF-8 BOM config reading.
 
 ## Known issues
 
