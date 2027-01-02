@@ -304,7 +304,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     struct KvDiskDirGuard {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
-    const int spec_asked = o.spec;
+    [[maybe_unused]] const int spec_asked = o.spec;   // read on HIP
     const bool no_spec = cli::normalize_speculation_options(o);
 #if defined(BASALT_BACKEND_HIP)
     // gfx11: prompt lookup's two rows past --spec do not take a window over the rows its int8 tile kernels hold, where a
