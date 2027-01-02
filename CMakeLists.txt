@@ -3566,6 +3566,8 @@ if(BUILD_TESTING)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+    basalt_gpu_test(NAME hc_fp8_mix_graph COMMAND hc_fp8_mix_parity --graph)
+    set_tests_properties(hc_fp8_mix_graph PROPERTIES TIMEOUT 60)
 
     add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
