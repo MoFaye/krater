@@ -206,10 +206,16 @@ __device__ __forceinline__ int wmma_m_row(int i, int lane) {
 }
 
 __device__ __forceinline__ fp4_f16x2 e2m1_pair_f16x2(uint32_t b) {
+    // v_mul_u32_u24 spreads 8-bit b=(hi4:lo4) into non-overlapping lanes:
+    //   t[8..10] = lo[0..2], t[11] = lo[3], t[24..26] = hi[0..2], t[27] = hi[3].
     // v_perm_b32 maps both 3-bit E2M1 magnitudes directly to FP16 high bytes (low bytes = 0x00 via sel=0x0C).
-    const uint32_t sel = 0x000C000Cu | ((b & 0x07u) << 8) | ((b & 0x70u) << 20);
-    const uint32_t pk = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel)
-                      | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    uint32_t t = __umul24(b, 0x00100100u);
+    // Keep t as a single 1-cycle v_mul_u32_u24; without this barrier LLVM folds (t << 4) into
+    // a 25-bit quarter-rate v_mul_lo_u32(b, 0x01001000).
+    asm("" : "+v"(t));
+    const uint32_t sel = (t & 0x07000700u) | 0x000C000Cu;
+    const uint32_t mag = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, sel);
+    const uint32_t pk = ((t << 4) & 0x80008000u) | mag;
     fp4_f16x2 res;
     __builtin_memcpy(&res, &pk, 4);
     return res;
@@ -232,12 +238,14 @@ __device__ __forceinline__ void unpack_fp4_16_to_f16_swz(uint64_t packed, uint8_
     const uint32_t lo = static_cast<uint32_t>(packed);
     const uint32_t hi = static_cast<uint32_t>(packed >> 32);
     fp4_f16x2 out[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t s = i * 8;
-        out[i]     = e2m1_pair_f16x2((lo >> s) & 0xFFu) * vs;
-        out[4 + i] = e2m1_pair_f16x2((hi >> s) & 0xFFu) * vs;
-    }
+    out[0] = e2m1_pair_f16x2(lo & 0xFFu) * vs;
+    out[1] = e2m1_pair_f16x2(__builtin_amdgcn_ubfe(lo, 8, 8)) * vs;
+    out[2] = e2m1_pair_f16x2(__builtin_amdgcn_ubfe(lo, 16, 8)) * vs;
+    out[3] = e2m1_pair_f16x2(lo >> 24) * vs;
+    out[4] = e2m1_pair_f16x2(hi & 0xFFu) * vs;
+    out[5] = e2m1_pair_f16x2(__builtin_amdgcn_ubfe(hi, 8, 8)) * vs;
+    out[6] = e2m1_pair_f16x2(__builtin_amdgcn_ubfe(hi, 16, 8)) * vs;
+    out[7] = e2m1_pair_f16x2(hi >> 24) * vs;
     uint4 v0, v1;
     __builtin_memcpy(&v0, out, 16);
     __builtin_memcpy(&v1, out + 4, 16);
@@ -561,6 +569,374 @@ __global__ __launch_bounds__(256, 2) void fp4_swiglu_hip_kernel(
     }
 }
 
+// Large-tile (256x256, 512 threads = 16 warps 4x4, 64 KiB LDS, 1 block/CU = 16 waves/CU) FP16 WMMA NVFP4 GEMM.
+// Doubles arithmetic intensity over 128x128 (4x4 = 16 WMMAs/ks/warp vs 2x4 = 8): 2x less unpack ALU, 1.5x fewer
+// ds_load_b128, 2x fewer __syncthreads(), and 2x less HBM/L2 traffic per FLOP with identical K-reduction order.
+template <int Mode>  // 0=f32 store, 1=f32 add, 2=bf16 store, 3=bf16 add
+__global__ __launch_bounds__(512, 1) void fp4_product_hip_256x256_kernel(
+    const uint8_t* __restrict__ w_codes, const uint8_t* __restrict__ w_scales, const float* __restrict__ w_scale,
+    int64_t rows, int64_t K, const uint8_t* __restrict__ a_codes, const uint8_t* __restrict__ a_scales,
+    const float* __restrict__ gs, int64_t tokens, void* __restrict__ dst, int64_t ld) {
+    __shared__ __align__(16) uint4 sa[256][8];
+    __shared__ __align__(16) uint4 sw[256][8];
+
+    constexpr int kGroupY = 8;
+    const int num_x = (int) gridDim.x;
+    const int num_y = (int) gridDim.y;
+    const int linear = (int) blockIdx.y * num_x + (int) blockIdx.x;
+    const int group_size = kGroupY * num_x;
+    const int group_id = linear / group_size;
+    const int first_y = group_id * kGroupY;
+    const int group_y = min(num_y - first_y, kGroupY);
+    const int rem = linear - group_id * group_size;
+    const int by = first_y + (rem % group_y);
+    const int bx = rem / group_y;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;   // wm = 0..3 (4x64=256), wn = 0..3 (4x64=256)
+    const int64_t t0 = (int64_t) bx * 256;
+    const int64_t r0 = (int64_t) by * 256;
+
+    const int l_row0 = tid >> 2;          // 0..127 (4 threads per row = 32B coalesced)
+    const int l_row1 = l_row0 + 128;      // 128..255
+    const int l_sub  = tid & 3;           // 0..3 (scale group within BK=64)
+    const int64_t gt0 = t0 + l_row0, gt1 = t0 + l_row1;
+    const int64_t gr0 = r0 + l_row0, gr1 = r0 + l_row1;
+    const bool vt0 = gt0 < tokens, vt1 = gt1 < tokens;
+    const bool vr0 = gr0 < rows,   vr1 = gr1 < rows;
+    const int64_t k_half = K >> 1;
+    const int ng = (int)(K >> 4);
+    const uint8_t* a_row0 = a_codes + gt0 * k_half;
+    const uint8_t* a_row1 = a_codes + gt1 * k_half;
+    const uint8_t* w_row0 = w_codes + gr0 * k_half;
+    const uint8_t* w_row1 = w_codes + gr1 * k_half;
+    const uint8_t* a_sc0 = a_scales + ((gt0 >> 8) * (K >> 8)) * 4096 + (gt0 & 255) * 16;
+    const uint8_t* a_sc1 = a_scales + ((gt1 >> 8) * (K >> 8)) * 4096 + (gt1 & 255) * 16;
+    const uint8_t* w_sc0 = w_scales + ((gr0 >> 7) * (K >> 6)) * 512 + (((gr0 & 31) * 4 + ((gr0 >> 5) & 3)) * 4);
+    const uint8_t* w_sc1 = w_scales + ((gr1 >> 7) * (K >> 6)) * 512 + (((gr1 & 31) * 4 + ((gr1 >> 5) & 3)) * 4);
+
+    fp4_v8f32 acc[4][4];
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+        for (int tn = 0; tn < 4; ++tn)
+            acc[tm][tn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int l16 = lane & 15;
+    const int ma0 = wm * 64 + l16;
+    const int ma1 = ma0 + 16;
+    const int ma2 = ma0 + 32;
+    const int ma3 = ma0 + 48;
+    const int wr0 = wn * 64 + l16;
+    const int wr1 = wr0 + 16;
+    const int wr2 = wr0 + 32;
+    const int wr3 = wr0 + 48;
+
+    auto mma_step = [&]() {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const fp4_frag va0 = load_wmma_frag_swz(sa[ma0], ks, ma0, lane);
+            const fp4_frag va1 = load_wmma_frag_swz(sa[ma1], ks, ma1, lane);
+            const fp4_frag va2 = load_wmma_frag_swz(sa[ma2], ks, ma2, lane);
+            const fp4_frag va3 = load_wmma_frag_swz(sa[ma3], ks, ma3, lane);
+            fp4_frag vb0 = load_wmma_frag_swz(sw[wr0], ks, wr0, lane);
+            fp4_frag vb1 = load_wmma_frag_swz(sw[wr1], ks, wr1, lane);
+            wmma_f16_16x16x16(acc[0][0], va0, vb0);
+            wmma_f16_16x16x16(acc[1][0], va1, vb0);
+            wmma_f16_16x16x16(acc[2][0], va2, vb0);
+            wmma_f16_16x16x16(acc[3][0], va3, vb0);
+            vb0 = load_wmma_frag_swz(sw[wr2], ks, wr2, lane);
+            wmma_f16_16x16x16(acc[0][1], va0, vb1);
+            wmma_f16_16x16x16(acc[1][1], va1, vb1);
+            wmma_f16_16x16x16(acc[2][1], va2, vb1);
+            wmma_f16_16x16x16(acc[3][1], va3, vb1);
+            vb1 = load_wmma_frag_swz(sw[wr3], ks, wr3, lane);
+            wmma_f16_16x16x16(acc[0][2], va0, vb0);
+            wmma_f16_16x16x16(acc[1][2], va1, vb0);
+            wmma_f16_16x16x16(acc[2][2], va2, vb0);
+            wmma_f16_16x16x16(acc[3][2], va3, vb0);
+            wmma_f16_16x16x16(acc[0][3], va0, vb1);
+            wmma_f16_16x16x16(acc[1][3], va1, vb1);
+            wmma_f16_16x16x16(acc[2][3], va2, vb1);
+            wmma_f16_16x16x16(acc[3][3], va3, vb1);
+#if !defined(FP4_WMMA_GFX12)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+        }
+    };
+
+    uint64_t pa0 = 0, pa1 = 0, pw0 = 0, pw1 = 0;
+    uint8_t sa0 = 0, sa1 = 0, sw0 = 0, sw1 = 0;
+    if (t0 + 256 <= tokens && r0 + 256 <= rows && (ng & 3) == 0 && ng > 0) {
+        auto prefetch_full = [&](int g0) {
+            const int g = g0 + l_sub;
+            const int64_t off = (int64_t)g * 8;
+            const int a_si = (g >> 4) * 4096 + (g & 15);
+            const int w_si = (g >> 2) * 512 + (g & 3);
+            pa0 = *reinterpret_cast<const uint64_t*>(a_row0 + off); sa0 = a_sc0[a_si];
+            pa1 = *reinterpret_cast<const uint64_t*>(a_row1 + off); sa1 = a_sc1[a_si];
+            pw0 = *reinterpret_cast<const uint64_t*>(w_row0 + off); sw0 = w_sc0[w_si];
+            pw1 = *reinterpret_cast<const uint64_t*>(w_row1 + off); sw1 = w_sc1[w_si];
+        };
+        prefetch_full(0);
+#pragma unroll 1
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            unpack_fp4_16_to_f16_swz(pa0, sa0, sa[l_row0], l_sub, l_row0);
+            unpack_fp4_16_to_f16_swz(pa1, sa1, sa[l_row1], l_sub, l_row1);
+            unpack_fp4_16_to_f16_swz(pw0, sw0, sw[l_row0], l_sub, l_row0);
+            unpack_fp4_16_to_f16_swz(pw1, sw1, sw[l_row1], l_sub, l_row1);
+            __syncthreads();
+            if (g0 + 4 < ng) prefetch_full(g0 + 4);
+            mma_step();
+            if (g0 + 4 < ng) __syncthreads();
+        }
+    } else {
+        auto prefetch = [&](int g0) {
+            const int g = g0 + l_sub;
+            if (g < ng) {
+                const int64_t off = (int64_t)g * 8;
+                const int a_si = (g >> 4) * 4096 + (g & 15);
+                const int w_si = (g >> 2) * 512 + (g & 3);
+                if (vt0) { pa0 = *reinterpret_cast<const uint64_t*>(a_row0 + off); sa0 = a_sc0[a_si]; }
+                if (vt1) { pa1 = *reinterpret_cast<const uint64_t*>(a_row1 + off); sa1 = a_sc1[a_si]; }
+                if (vr0) { pw0 = *reinterpret_cast<const uint64_t*>(w_row0 + off); sw0 = w_sc0[w_si]; }
+                if (vr1) { pw1 = *reinterpret_cast<const uint64_t*>(w_row1 + off); sw1 = w_sc1[w_si]; }
+            }
+        };
+        if (0 < ng) prefetch(0);
+#pragma unroll 1
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            const bool valid_g = (g0 + l_sub) < ng;
+            if (vt0 && valid_g) unpack_fp4_16_to_f16_swz(pa0, sa0, sa[l_row0], l_sub, l_row0);
+            else zero_16_f16_swz(sa[l_row0], l_sub, l_row0);
+            if (vt1 && valid_g) unpack_fp4_16_to_f16_swz(pa1, sa1, sa[l_row1], l_sub, l_row1);
+            else zero_16_f16_swz(sa[l_row1], l_sub, l_row1);
+            if (vr0 && valid_g) unpack_fp4_16_to_f16_swz(pw0, sw0, sw[l_row0], l_sub, l_row0);
+            else zero_16_f16_swz(sw[l_row0], l_sub, l_row0);
+            if (vr1 && valid_g) unpack_fp4_16_to_f16_swz(pw1, sw1, sw[l_row1], l_sub, l_row1);
+            else zero_16_f16_swz(sw[l_row1], l_sub, l_row1);
+            __syncthreads();
+            if (g0 + 4 < ng) prefetch(g0 + 4);
+            mma_step();
+            if (g0 + 4 < ng) __syncthreads();
+        }
+    }
+
+    const float ws = (*w_scale) * 65536.0f;
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+        const int m_base = wm * 64 + tm * 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + m_base + wmma_m_row(i, lane);
+            if (t >= tokens) continue;
+            const float scale = gs[t] * ws;
+#pragma unroll
+            for (int tn = 0; tn < 4; ++tn) {
+                const int64_t r = r0 + wn * 64 + tn * 16 + l16;
+                if (r >= rows) continue;
+                const float v = acc[tm][tn][i] * scale;
+                const int64_t idx = t * ld + r;
+                if constexpr (Mode == 0) reinterpret_cast<float*>(dst)[idx] = v;
+                else if constexpr (Mode == 1) reinterpret_cast<float*>(dst)[idx] += v;
+                else if constexpr (Mode == 2) reinterpret_cast<uint16_t*>(dst)[idx] = basalt::kernels::bf16_from_f32(v);
+                else {
+                    auto* p = reinterpret_cast<uint16_t*>(dst) + idx;
+                    *p = basalt::kernels::bf16_from_f32(basalt::kernels::f32_from_bf16(*p) + v);
+                }
+            }
+        }
+    }
+}
+
+// Large-tile (256x128 gate+up, 512 threads = 16 warps 4x4, 64 KiB LDS, 1 block/CU = 16 waves/CU) FP16 WMMA NVFP4 SwiGLU.
+template <bool OutF32 = false>
+__global__ __launch_bounds__(512, 1) void fp4_swiglu_hip_256x128_kernel(
+    const uint8_t* __restrict__ wg_c, const uint8_t* __restrict__ wg_s, const float* __restrict__ sg,
+    const uint8_t* __restrict__ wu_c, const uint8_t* __restrict__ wu_s, const float* __restrict__ su,
+    int64_t rows, int64_t K, const uint8_t* __restrict__ a_c, const uint8_t* __restrict__ a_s,
+    const float* __restrict__ gs, int64_t tokens, void* __restrict__ dst, int64_t ld) {
+    __shared__ __align__(16) uint4 sa[256][8];
+    __shared__ __align__(16) uint4 swg[128][8];
+    __shared__ __align__(16) uint4 swu[128][8];
+
+    constexpr int kGroupY = 8;
+    const int num_x = (int) gridDim.x;
+    const int num_y = (int) gridDim.y;
+    const int linear = (int) blockIdx.y * num_x + (int) blockIdx.x;
+    const int group_size = kGroupY * num_x;
+    const int group_id = linear / group_size;
+    const int first_y = group_id * kGroupY;
+    const int group_y = min(num_y - first_y, kGroupY);
+    const int rem = linear - group_id * group_size;
+    const int by = first_y + (rem % group_y);
+    const int bx = rem / group_y;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;   // wm = 0..3 (4x64=256), wn = 0..3 (4x32=128)
+    const int64_t t0 = (int64_t) bx * 256;
+    const int64_t r0 = (int64_t) by * 128;
+
+    const int l_row0 = tid >> 2;         // 0..127 (4 threads per row = 32B coalesced)
+    const int l_row1 = l_row0 + 128;     // 128..255 for A
+    const int l_sub  = tid & 3;          // 0..3 (scale group within BK=64)
+    const int64_t gt0 = t0 + l_row0, gt1 = t0 + l_row1;
+    const int64_t gr  = r0 + l_row0;
+    const bool vt0 = gt0 < tokens, vt1 = gt1 < tokens;
+    const bool vr  = gr < rows;
+    const int64_t k_half = K >> 1;
+    const int ng = (int)(K >> 4);
+    const uint8_t* a_row0  = a_c  + gt0 * k_half;
+    const uint8_t* a_row1  = a_c  + gt1 * k_half;
+    const uint8_t* wg_row  = wg_c + gr  * k_half;
+    const uint8_t* wu_row  = wu_c + gr  * k_half;
+    const uint8_t* a_sc0   = a_s  + ((gt0 >> 8) * (K >> 8)) * 4096 + (gt0 & 255) * 16;
+    const uint8_t* a_sc1   = a_s  + ((gt1 >> 8) * (K >> 8)) * 4096 + (gt1 & 255) * 16;
+    const int64_t w_sc_off = ((gr >> 7) * (K >> 6)) * 512 + (((gr & 31) * 4 + ((gr >> 5) & 3)) * 4);
+    const uint8_t* wg_sc   = wg_s + w_sc_off;
+    const uint8_t* wu_sc   = wu_s + w_sc_off;
+
+    fp4_v8f32 ag[4][2], au[4][2];
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+        for (int tn = 0; tn < 2; ++tn) {
+            ag[tm][tn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            au[tm][tn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+
+    const int l16 = lane & 15;
+    const int ma0 = wm * 64 + l16;
+    const int ma1 = ma0 + 16;
+    const int ma2 = ma0 + 32;
+    const int ma3 = ma0 + 48;
+    const int wr0 = wn * 32 + l16;
+    const int wr1 = wr0 + 16;
+
+    auto mma_step = [&]() {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const fp4_frag va0 = load_wmma_frag_swz(sa[ma0], ks, ma0, lane);
+            const fp4_frag va1 = load_wmma_frag_swz(sa[ma1], ks, ma1, lane);
+            const fp4_frag va2 = load_wmma_frag_swz(sa[ma2], ks, ma2, lane);
+            const fp4_frag va3 = load_wmma_frag_swz(sa[ma3], ks, ma3, lane);
+            fp4_frag vb0 = load_wmma_frag_swz(swg[wr0], ks, wr0, lane);
+            fp4_frag vb1 = load_wmma_frag_swz(swu[wr0], ks, wr0, lane);
+            wmma_f16_16x16x16(ag[0][0], va0, vb0);
+            wmma_f16_16x16x16(ag[1][0], va1, vb0);
+            wmma_f16_16x16x16(ag[2][0], va2, vb0);
+            wmma_f16_16x16x16(ag[3][0], va3, vb0);
+            vb0 = load_wmma_frag_swz(swg[wr1], ks, wr1, lane);
+            wmma_f16_16x16x16(au[0][0], va0, vb1);
+            wmma_f16_16x16x16(au[1][0], va1, vb1);
+            wmma_f16_16x16x16(au[2][0], va2, vb1);
+            wmma_f16_16x16x16(au[3][0], va3, vb1);
+            vb1 = load_wmma_frag_swz(swu[wr1], ks, wr1, lane);
+            wmma_f16_16x16x16(ag[0][1], va0, vb0);
+            wmma_f16_16x16x16(ag[1][1], va1, vb0);
+            wmma_f16_16x16x16(ag[2][1], va2, vb0);
+            wmma_f16_16x16x16(ag[3][1], va3, vb0);
+            wmma_f16_16x16x16(au[0][1], va0, vb1);
+            wmma_f16_16x16x16(au[1][1], va1, vb1);
+            wmma_f16_16x16x16(au[2][1], va2, vb1);
+            wmma_f16_16x16x16(au[3][1], va3, vb1);
+#if !defined(FP4_WMMA_GFX12)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+        }
+    };
+
+    uint64_t pa0 = 0, pa1 = 0, pwg = 0, pwu = 0;
+    uint8_t sa0 = 0, sa1 = 0, swg_s = 0, swu_s = 0;
+    if (t0 + 256 <= tokens && r0 + 128 <= rows && (ng & 3) == 0 && ng > 0) {
+        auto prefetch_full = [&](int g0) {
+            const int g = g0 + l_sub;
+            const int64_t off = (int64_t)g * 8;
+            const int a_si = (g >> 4) * 4096 + (g & 15);
+            const int w_si = (g >> 2) * 512 + (g & 3);
+            pa0 = *reinterpret_cast<const uint64_t*>(a_row0 + off); sa0 = a_sc0[a_si];
+            pa1 = *reinterpret_cast<const uint64_t*>(a_row1 + off); sa1 = a_sc1[a_si];
+            pwg = *reinterpret_cast<const uint64_t*>(wg_row + off); swg_s = wg_sc[w_si];
+            pwu = *reinterpret_cast<const uint64_t*>(wu_row + off); swu_s = wu_sc[w_si];
+        };
+        prefetch_full(0);
+#pragma unroll 1
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            unpack_fp4_16_to_f16_swz(pa0, sa0, sa[l_row0], l_sub, l_row0);
+            unpack_fp4_16_to_f16_swz(pa1, sa1, sa[l_row1], l_sub, l_row1);
+            unpack_fp4_16_to_f16_swz(pwg, swg_s, swg[l_row0], l_sub, l_row0);
+            unpack_fp4_16_to_f16_swz(pwu, swu_s, swu[l_row0], l_sub, l_row0);
+            __syncthreads();
+            if (g0 + 4 < ng) prefetch_full(g0 + 4);
+            mma_step();
+            if (g0 + 4 < ng) __syncthreads();
+        }
+    } else {
+        auto prefetch = [&](int g0) {
+            const int g = g0 + l_sub;
+            if (g < ng) {
+                const int64_t off = (int64_t)g * 8;
+                const int a_si = (g >> 4) * 4096 + (g & 15);
+                const int w_si = (g >> 2) * 512 + (g & 3);
+                if (vt0) { pa0 = *reinterpret_cast<const uint64_t*>(a_row0 + off); sa0 = a_sc0[a_si]; }
+                if (vt1) { pa1 = *reinterpret_cast<const uint64_t*>(a_row1 + off); sa1 = a_sc1[a_si]; }
+                if (vr) {
+                    pwg   = *reinterpret_cast<const uint64_t*>(wg_row + off);
+                    swg_s = wg_sc[w_si];
+                    pwu   = *reinterpret_cast<const uint64_t*>(wu_row + off);
+                    swu_s = wu_sc[w_si];
+                }
+            }
+        };
+        if (0 < ng) prefetch(0);
+#pragma unroll 1
+        for (int g0 = 0; g0 < ng; g0 += 4) {
+            const bool valid_g = (g0 + l_sub) < ng;
+            if (vt0 && valid_g) unpack_fp4_16_to_f16_swz(pa0, sa0, sa[l_row0], l_sub, l_row0);
+            else zero_16_f16_swz(sa[l_row0], l_sub, l_row0);
+            if (vt1 && valid_g) unpack_fp4_16_to_f16_swz(pa1, sa1, sa[l_row1], l_sub, l_row1);
+            else zero_16_f16_swz(sa[l_row1], l_sub, l_row1);
+            if (vr && valid_g) {
+                unpack_fp4_16_to_f16_swz(pwg, swg_s, swg[l_row0], l_sub, l_row0);
+                unpack_fp4_16_to_f16_swz(pwu, swu_s, swu[l_row0], l_sub, l_row0);
+            } else {
+                zero_16_f16_swz(swg[l_row0], l_sub, l_row0);
+                zero_16_f16_swz(swu[l_row0], l_sub, l_row0);
+            }
+            __syncthreads();
+            if (g0 + 4 < ng) prefetch(g0 + 4);
+            mma_step();
+            if (g0 + 4 < ng) __syncthreads();
+        }
+    }
+
+    const float wsg = (*sg) * 65536.0f, wsu = (*su) * 65536.0f;
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+        const int m_base = wm * 64 + tm * 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + m_base + wmma_m_row(i, lane);
+            if (t >= tokens) continue;
+            const float gt_s = gs[t];
+            const float scg = gt_s * wsg;
+            const float scu = gt_s * wsu;
+#pragma unroll
+            for (int tn = 0; tn < 2; ++tn) {
+                const int64_t r = r0 + wn * 32 + tn * 16 + l16;
+                if (r >= rows) continue;
+                const float gv = ag[tm][tn][i] * scg;
+                const float uv = au[tm][tn][i] * scu;
+                const float h = (gv / (1.0f + __expf(-gv))) * uv;
+                if constexpr (OutF32) static_cast<float*>(dst)[t * ld + r] = h;
+                else static_cast<uint16_t*>(dst)[t * ld + r] = basalt::kernels::bf16_from_f32(h);
+            }
+        }
+    }
+}
+
 __global__ void row_amax_bf16_kernel(const uint16_t* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                      float* __restrict__ amax) {
     const int64_t r = blockIdx.x;
@@ -651,6 +1027,22 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     fp4_quantize_kernel<uint16_t, true, false><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
         x, w, eps, nullptr, rows, cols, cols, codes, scales, gs, xn);
 }
+template <int Mode>
+static void launch_product_hip(const uint8_t* wc, const uint8_t* ws, const float* w_scale, int64_t rows, int64_t K,
+                               const uint8_t* ac, const uint8_t* as, const float* gs, int64_t tokens, void* dst,
+                               int64_t ld, cudaStream_t stream) {
+    const int64_t gx256 = (tokens + 255) / 256;
+    const int64_t gy256 = (rows + 255) / 256;
+    if ((tokens >= 1024 || (tokens >= 512 && (tokens & 255) == 0)) && rows >= 256 && gx256 * gy256 >= 80) {
+        dim3 grid((unsigned) gx256, (unsigned) gy256);
+        fp4_product_hip_256x256_kernel<Mode><<<grid, 512, 0, stream>>>(
+            wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
+    } else {
+        dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 127) / 128));
+        fp4_product_hip_kernel<Mode><<<grid, 256, 0, stream>>>(
+            wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
+    }
+}
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
              int64_t tokens, float* dst, int64_t ld, bool add, void* stream) {
     if (tokens <= 0 || rows <= 0) return;
@@ -658,9 +1050,8 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     const auto* ws = wc + basalt::kernels::nvfp4p::scale_offset(rows, K);
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
-    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 127) / 128));
-    if (add) fp4_product_hip_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
-    else     fp4_product_hip_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
+    if (add) launch_product_hip<1>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
+    else     launch_product_hip<0>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
 }
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
@@ -669,8 +1060,7 @@ void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, 
     const auto* ws = wc + basalt::kernels::nvfp4p::scale_offset(rows, K);
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
-    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 127) / 128));
-    fp4_product_hip_kernel<2><<<grid, 256, 0, (cudaStream_t) stream>>>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
+    launch_product_hip<2>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
 }
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
@@ -679,8 +1069,24 @@ void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t
     const auto* ws = wc + basalt::kernels::nvfp4p::scale_offset(rows, K);
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
-    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 127) / 128));
-    fp4_product_hip_kernel<3><<<grid, 256, 0, (cudaStream_t) stream>>>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld);
+    launch_product_hip<3>(wc, ws, w_scale, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
+}
+template <bool OutF32>
+static void launch_swiglu_hip(const uint8_t* wgc, const uint8_t* wgs, const float* s_gate, const uint8_t* wuc,
+                              const uint8_t* wus, const float* s_up, int64_t rows, int64_t K, const uint8_t* ac,
+                              const uint8_t* as, const float* gs, int64_t tokens, void* dst, int64_t ld,
+                              cudaStream_t stream) {
+    const int64_t gx256 = (tokens + 255) / 256;
+    const int64_t gy128 = (rows + 127) / 128;
+    if ((tokens >= 1024 || (tokens >= 512 && (tokens & 255) == 0)) && rows >= 128 && gx256 * gy128 >= 80) {
+        dim3 grid((unsigned) gx256, (unsigned) gy128);
+        fp4_swiglu_hip_256x128_kernel<OutF32><<<grid, 512, 0, stream>>>(
+            wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
+    } else {
+        dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 63) / 64));
+        fp4_swiglu_hip_kernel<OutF32><<<grid, 256, 0, stream>>>(
+            wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
+    }
 }
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
@@ -691,9 +1097,7 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     const auto* wus = wuc + basalt::kernels::nvfp4p::scale_offset(rows, K);
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
-    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 63) / 64));
-    fp4_swiglu_hip_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
+    launch_swiglu_hip<false>(wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
     if (amax) row_amax_bf16_kernel<<<(unsigned) tokens, 256, 0, (cudaStream_t) stream>>>(dst, tokens, rows, ld, amax);
 }
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
@@ -705,9 +1109,7 @@ void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const
     const auto* wus = wuc + basalt::kernels::nvfp4p::scale_offset(rows, K);
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
-    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 63) / 64));
-    fp4_swiglu_hip_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
+    launch_swiglu_hip<true>(wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld, (cudaStream_t) stream);
 }
 static void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) {
