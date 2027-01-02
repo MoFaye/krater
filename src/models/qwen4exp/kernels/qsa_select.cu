@@ -345,7 +345,9 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
 #endif
 }
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX11)
+#define BASALT_BF_LB __launch_bounds__(256, 2)
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
 #define BASALT_BF_LB __launch_bounds__(256, 1)
 #else
 #define BASALT_BF_LB __launch_bounds__(256, 2)
@@ -359,12 +361,22 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
     // the key range: blocks below the tile's largest n_bid (each query writes below its own)
+#if defined(BASALT_HIP_GFX11)
+    int* s_hi_ptr = reinterpret_cast<int*>(bsm);
+    if (t == 0) *s_hi_ptr = 0;
+    __syncthreads();
+    if (t < BF_QT && q0 + t < nq) atomicMax(s_hi_ptr, steps[(q0 + t) * kStepCount + kStepNBid]);
+    __syncthreads();
+    const int64_t hi = *s_hi_ptr < reach ? *s_hi_ptr : reach;
+    __syncthreads();
+#else
     __shared__ int s_hi;
     if (t == 0) s_hi = 0;
     __syncthreads();
     if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
     __syncthreads();
     const int64_t hi = s_hi < reach ? s_hi : reach;
+#endif
     const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
     if (first >= hi) return;
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -397,6 +409,20 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
     const int r_a = warp * 16 + l_r;
     const int64_t qa_row = q0 + (r_a >> 2);
     const float* qp = q_idx + (qa_row < nq ? qa_row : 0) * IDX_HEADS * IDX_DIM + (r_a & 3) * IDX_DIM;
+#if defined(BASALT_HIP_GFX11)
+    uint4 qa_half[IDX_DIM / 16];
+#pragma unroll
+    for (int k = 0; k < IDX_DIM / 16; ++k) {
+        uint32_t u[4] = {0u, 0u, 0u, 0u};
+        if (qa_row < nq) {
+            const float4 v0 = __ldg(reinterpret_cast<const float4*>(qp + k * 16 + l_h * 8));
+            const float4 v1 = __ldg(reinterpret_cast<const float4*>(qp + k * 16 + l_h * 8 + 4));
+            u[0] = bf2(v0.x, v0.y); u[1] = bf2(v0.z, v0.w);
+            u[2] = bf2(v1.x, v1.y); u[3] = bf2(v1.z, v1.w);
+        }
+        qa_half[k] = make_uint4(u[0], u[1], u[2], u[3]);
+    }
+#endif
     int nbid_q[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -437,24 +463,38 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
                                   : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
+#if defined(BASALT_HIP_GFX11)
+    constexpr int kKs = IDX_DIM;
     auto store = [&](int buf) {
-        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+        uint16_t* dst = ksm + buf * BF_NB * kKs;
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+            const int sc = (((c >> 3) ^ (row & 7)) << 3) + (c & 7);
+            *reinterpret_cast<uint2*>(dst + row * kKs + sc) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
         }
     };
+#else
+    constexpr int kKs = BF_KS;
+    auto store = [&](int buf) {
+        uint16_t* dst = ksm + buf * BF_NB * kKs;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            *reinterpret_cast<uint2*>(dst + row * kKs + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+        }
+    };
+#endif
     load(first);
     store(0);
     __syncthreads();
     int buf = 0;
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
         const bool more = b0 + stride < hi;
-#if !(defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103))
+#if !defined(BASALT_HIP_GFX103)
         if (more) load(b0 + stride);
 #endif
-        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+        const uint16_t* keys = ksm + buf * BF_NB * kKs;
 #if defined(__gfx1200__) || defined(__gfx1201__)
         v8f32 acc[BF_NB / 16];
 #pragma unroll
@@ -463,7 +503,7 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
         for (int k = 0; k < IDX_DIM / 16; ++k) {
 #pragma unroll
             for (int n = 0; n < BF_NB / 16; ++n) {
-                const v8bf16 kb = *reinterpret_cast<const v8bf16*>(keys + (n * 16 + l_r) * BF_KS + k * 16 + l_h * 8);
+                const v8bf16 kb = *reinterpret_cast<const v8bf16*>(keys + (n * 16 + l_r) * kKs + k * 16 + l_h * 8);
                 acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa_w[k], kb, acc[n]);
             }
         }
@@ -483,6 +523,32 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
         v8f32 acc[BF_NB / 16];
 #pragma unroll
         for (int n = 0; n < BF_NB / 16; ++n) acc[n] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+            const uint4 qm = qa_half[k];
+            const uint4 qp_sh = make_uint4(__shfl_xor_sync(0xffffffffu, qm.x, 16),
+                                           __shfl_xor_sync(0xffffffffu, qm.y, 16),
+                                           __shfl_xor_sync(0xffffffffu, qm.z, 16),
+                                           __shfl_xor_sync(0xffffffffu, qm.w, 16));
+            uint4 qpair[2] = {l_h ? qp_sh : qm, l_h ? qm : qp_sh};
+            v16bf16 qa_k;
+            __builtin_memcpy(&qa_k, qpair, 32);
+#pragma unroll
+            for (int n = 0; n < BF_NB / 16; ++n) {
+                const int row = n * 16 + l_r;
+                const int s0 = ((k * 2) ^ (row & 7)) << 3;
+                const int s1 = ((k * 2 + 1) ^ (row & 7)) << 3;
+                const uint4 k0 = *reinterpret_cast<const uint4*>(keys + row * kKs + s0);
+                const uint4 k1 = *reinterpret_cast<const uint4*>(keys + row * kKs + s1);
+                uint4 kpair[2] = {k0, k1};
+                v16bf16 kb;
+                __builtin_memcpy(&kb, kpair, 32);
+                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa_k, kb, acc[n]);
+            }
+            asm volatile("" : "+v"(acc[0]), "+v"(acc[1]), "+v"(acc[2]), "+v"(acc[3]) :: "memory");
+        }
+#else
 #pragma unroll 1
         for (int k = 0; k < IDX_DIM / 16; ++k) {
             uint32_t u[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -498,14 +564,15 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
             __builtin_memcpy(&qa_k, u, 32);
 #pragma unroll
             for (int n = 0; n < BF_NB / 16; ++n) {
-                const uint4 k0 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * BF_KS + k * 16);
-                const uint4 k1 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * BF_KS + k * 16 + 8);
+                const uint4 k0 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * kKs + k * 16);
+                const uint4 k1 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * kKs + k * 16 + 8);
                 uint4 kpair[2] = {k0, k1};
                 v16bf16 kb;
                 __builtin_memcpy(&kb, kpair, 32);
                 acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa_k, kb, acc[n]);
             }
         }
+#endif
 #pragma unroll
         for (int n = 0; n < BF_NB / 16; ++n) {
             const int64_t b = b0 + n * 16 + l_r;
@@ -528,7 +595,7 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
         for (int k = 0; k < IDX_DIM / 16; ++k) {
 #pragma unroll
             for (int n = 0; n < BF_NB / 8; ++n) {
-                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
+                const uint16_t* kr = keys + (n * 8 + gid) * kKs + k * 16 + lid * 2;
                 mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
             }
         }
@@ -548,7 +615,7 @@ __global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ 
         }
 #endif
         if (more) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX103)
             load(b0 + stride);
 #endif
             store(1 - buf);
@@ -1468,6 +1535,23 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     return true;
 }
 
+static int bf_smem_bytes(int dev) {
+#if defined(BASALT_BACKEND_HIP)
+    static std::atomic<int> sz[64];
+    int v = sz[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0;
+        (void) cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        v = (major == 11) ? (2 * BF_NB * IDX_DIM * (int) sizeof(uint16_t)) : BF_SMEM;
+        sz[dev].store(v, std::memory_order_release);
+    }
+    return v;
+#else
+    (void) dev;
+    return BF_SMEM;
+#endif
+}
+
 bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
@@ -1475,7 +1559,7 @@ bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bf_smem_bytes(dev)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -1493,8 +1577,9 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
+    const int smem = bf_smem_bytes(dev);
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1509,7 +1594,7 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, smem, (cudaStream_t) stream>>>(
         pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
