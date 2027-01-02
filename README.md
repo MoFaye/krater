@@ -78,8 +78,6 @@ On 16 GB Radeon cards (`RX 9070 XT`, `RX 7800 XT`), `Qwen4-35B-A3B` (`STQ-3.000b
 | **Supported** | **RDNA 3.5** | `gfx1151`, `gfx1150` | Ryzen AI 9 HX 370 / Radeon 890M, Strix Halo (UMA iGPU) |
 | **Supported** | **RDNA 2** | `gfx1030` (`gfx1031`, `gfx1032` in `hip-rdna2`) | Radeon PRO V620 (32 GB), RX 6800 / 6800 XT / 6900 XT (`gfx1030`); RX 6700 XT (`gfx1031`) and RX 6600 XT (`gfx1032`) build targets included |
 
-Looking for **Vega 20** (`gfx906`: Instinct MI50 / MI60, Radeon VII)? Check out the community fork [0c33/caldera](https://github.com/0c33/caldera).
-
 ---
 
 ## Getting Started
