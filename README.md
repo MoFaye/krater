@@ -39,7 +39,7 @@ RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K 
 | | llama.cpp | 34 | 800 | 31.8 s |
 | Muse Glimmer 1.5 30B | **Krater** | **149** | **1,617** | **14.9 s** |
 | | llama.cpp | 73 ¹ | 1,012 | 24.9 s |
-| Muse Glimmer 1.5 30B STQ (3.50 bpw) | **Krater** | **131** | **1,406** | **17.1 s** |
+| Muse Glimmer 1.5 30B STQ (3.50 bpw) | **Krater** | **142** | **1,536** | **15.6 s** |
 | Muse Glimmer 1.5 30B Heretic | **Krater** | **152** | **1,616** | **14.9 s** |
 
 Qwen4 and Mistral 5 Nano were measured on January 1, 2027, and Muse Glimmer STQ on January 2, 2027 with `krater\bench.py` (Muse Glimmer NVFP4 rows: December 30, 2026). Muse Glimmer STQ uses 2.7 GiB less VRAM (`13.7 GiB` weights); per the [pack card](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) (417-conversation BF16 evaluation), it reduces KL divergence by 28.2% vs Meta's NVFP4 (`0.0353` vs `0.0491`). Mistral 5 Nano also reads a prompt of 237K tokens at 3,477 tok/s in its 256K preset.

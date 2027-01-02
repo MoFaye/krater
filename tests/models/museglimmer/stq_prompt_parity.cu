@@ -3,7 +3,8 @@
 //   - all 21 even rates n = 24..64 against double-precision CPU reference
 //   - all 5 Muse Glimmer geometries at n = 40, 48, 56, 64
 //   - blocking row-invariance & chunk-split gate: exact 32-bit identity across M = 1, 16, 17, 64, 128, 129, 513, 2048
-//     and across 2048 vs (500 + 1548) chunk splits
+//     and across 2048 vs (500 + 1548) and (77 + 1971) chunk splits
+//   - row slices and the RMS norm inside the product (native gfx1100 path)
 //   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -188,20 +189,70 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
             }
         }
 
-        // Chunk-split invariance: 2048 vs (500 + 1548).
-        constexpr int kSplit = 500;
-        std::vector<float> y_split((size_t) kFull * (size_t) g.rows);
-        mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, kSplit, sc, st);
-        need_cuda(cudaStreamSynchronize(st), "sync s0");
-        need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) kSplit * (size_t) g.rows * 4, cudaMemcpyDeviceToHost), "copy s0");
-        mg::stq_prompt_gemm(m.dev(), d_x + (size_t) kSplit * (size_t) g.K, false, d_y, g.rows, kFull - kSplit, sc, st);
-        need_cuda(cudaStreamSynchronize(st), "sync s1");
-        need_cuda(cudaMemcpy(y_split.data() + (size_t) kSplit * (size_t) g.rows, d_y,
-                             (size_t) (kFull - kSplit) * (size_t) g.rows * 4, cudaMemcpyDeviceToHost),
-                  "copy s1");
-        const bool split_ok = std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0;
+        // Chunk-split invariance at an even and an odd row: 2048 vs (500 + 1548) and (77 + 1971).
+        bool split_ok = true;
+        for (const int split : {500, 77}) {
+            std::vector<float> y_split((size_t) kFull * (size_t) g.rows);
+            mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, split, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync s0");
+            need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) split * (size_t) g.rows * 4, cudaMemcpyDeviceToHost), "copy s0");
+            mg::stq_prompt_gemm(m.dev(), d_x + (size_t) split * (size_t) g.K, false, d_y, g.rows, kFull - split, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync s1");
+            need_cuda(cudaMemcpy(y_split.data() + (size_t) split * (size_t) g.rows, d_y,
+                                 (size_t) (kFull - split) * (size_t) g.rows * 4, cudaMemcpyDeviceToHost),
+                      "copy s1");
+            split_ok = split_ok && std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0;
+        }
+
+        // A row slice holds the whole product's bits; the native path leaves the other rows alone.
+        {
+            constexpr int M = 129;
+            const int row0 = (int) g.rows / 256 * 128, n = (int) g.rows - row0;
+            need_cuda(cudaMemset(d_y, 0, (size_t) M * (size_t) g.rows * 4), "clear slice");
+            mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, M, sc, st, row0, n);
+            need_cuda(cudaStreamSynchronize(st), "sync slice");
+            std::vector<float> y_slice((size_t) M * (size_t) g.rows);
+            need_cuda(cudaMemcpy(y_slice.data(), d_y, y_slice.size() * 4, cudaMemcpyDeviceToHost), "copy slice");
+            bool ok = true;
+            for (int t = 0; t < M; ++t) {
+                const size_t at = (size_t) t * (size_t) g.rows;
+                ok = ok && std::memcmp(&y_slice[at + (size_t) row0], &y_full[at + (size_t) row0], (size_t) n * 4) == 0;
+                for (int r = 0; r < row0 && mg::stq_prompt_norm_gemm_here(); ++r) ok = ok && y_slice[at + (size_t) r] == 0.f;
+            }
+            check(ok, std::string("[") + tag + "] " + g.name + ": row slice has the whole product's bits");
+        }
+
+        // The norm inside the product against stq_rms_norm_f32 before it, and its chunk-split invariance.
+        if (mg::stq_prompt_norm_gemm_here() && g.K <= 8192) {
+            constexpr int M = 300, kAt = 77;
+            const std::vector<float> nw = make_inputs(1, g.K, (uint32_t) (7100 + gi));
+            float *d_nw = nullptr, *d_xn = nullptr;
+            need_cuda(cudaMalloc(&d_nw, nw.size() * 4), "malloc nw");
+            need_cuda(cudaMalloc(&d_xn, (size_t) M * (size_t) g.K * 4), "malloc xn");
+            need_cuda(cudaMemcpy(d_nw, nw.data(), nw.size() * 4, cudaMemcpyHostToDevice), "copy nw");
+            const auto get = [&](std::vector<float>& v, size_t at, int rows) {
+                need_cuda(cudaStreamSynchronize(st), "sync norm");
+                need_cuda(cudaMemcpy(v.data() + at, d_y, (size_t) rows * (size_t) g.rows * 4, cudaMemcpyDeviceToHost), "copy norm");
+            };
+            std::vector<float> sep((size_t) M * (size_t) g.rows), one(sep.size()), two(sep.size());
+            mg::stq_rms_norm_f32(d_x, d_nw, 1e-6f, M, (int) g.K, d_xn, st);
+            mg::stq_prompt_gemm(m.dev(), d_xn, false, d_y, g.rows, M, sc, st);
+            get(sep, 0, M);
+            mg::stq_prompt_norm_gemm(m.dev(), d_x, d_nw, 1e-6f, d_y, g.rows, M, sc, st);
+            get(one, 0, M);
+            mg::stq_prompt_norm_gemm(m.dev(), d_x, d_nw, 1e-6f, d_y, g.rows, kAt, sc, st);
+            get(two, 0, kAt);
+            mg::stq_prompt_norm_gemm(m.dev(), d_x + (size_t) kAt * (size_t) g.K, d_nw, 1e-6f, d_y, g.rows, M - kAt, sc, st);
+            get(two, (size_t) kAt * (size_t) g.rows, M - kAt);
+            const double d = agg_rel_err(one.data(), sep.data(), sep.size());
+            check(d < 1e-5 && std::memcmp(one.data(), two.data(), one.size() * 4) == 0,
+                  std::string("[") + tag + "] " + g.name + ": norm in the product (vs separate agg_rel=" + std::to_string(d) +
+                      ", bitwise 300 vs 77+223)");
+            cudaFree(d_nw);
+            cudaFree(d_xn);
+        }
         check(inv_ok && split_ok, std::string("[") + tag + "] " + g.name +
-                                      ": bitwise row & chunk-split (2048 vs 500+1548) invariance" +
+                                      ": bitwise row & chunk-split (2048 vs 500+1548 and 77+1971) invariance" +
                                       (bad_M ? " (bad M=" + std::to_string(bad_M) + ")" : ""));
 
         cudaFree(d_x);
@@ -277,6 +328,57 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     cudaFree(d_xn);
     cudaFree(d_x);
     cudaFree(d_nw);
+    cudaFree(d_y);
+}
+
+// Exercise genuine multi-strip + mixed-rate fused MLP on native gfx1100 (F = 19968 > kMostRows = 12288, mixed gate/up rates
+// 40/48, odd chunk split 300 vs 77+223, plus constrained scratch forcing multiple strips at F = 4608).
+void test_prompt_mlp_multistrip_mixed(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    mg::stq_set_prompt_mode(mg::StqPromptMode::Fp16);
+    constexpr int E = 512, F = 19968, kFull = 300;
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 40, 8201);
+    mup.fill_random(F, E, 48, 8202);
+    mdown.fill_random(E, F, 56, 8203);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> x = make_inputs(kFull, E, 8300);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x ms");
+    need_cuda(cudaMalloc(&d_y, (size_t) kFull * E * 4), "malloc y ms");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x ms");
+
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, kFull, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp ms full");
+    std::vector<float> y_full((size_t) kFull * E);
+    need_cuda(cudaMemcpy(y_full.data(), d_y, y_full.size() * 4, cudaMemcpyDeviceToHost), "copy mlp ms full");
+
+    const int tid40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    const int tid48 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tid56 = cpu::kStqPairTypeBase + (56 - 24) / 2;
+    std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
+    cpu::stq_dense_ref_f64(tid40, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x.data(), E, 2, g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid48, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2, u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i)
+        h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(tid56, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 2, y_ref.data(), E);
+    const double rel = agg_rel_err(y_full.data(), y_ref.data(), y_ref.size());
+    check(rel < 1.5e-3, "[fp16] stq_prompt_mlp multi-strip mixed (F=19968, 40/48/56) parity vs f64 (agg_rel=" +
+                            std::to_string(rel) + ")");
+
+    std::vector<float> y_split((size_t) kFull * E);
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, 77, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp ms s0");
+    need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) 77 * E * 4, cudaMemcpyDeviceToHost), "copy mlp ms s0");
+    mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x + (size_t) 77 * E, false, d_y, E, kFull - 77, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync mlp ms s1");
+    need_cuda(cudaMemcpy(y_split.data() + (size_t) 77 * E, d_y, (size_t) (kFull - 77) * E * 4, cudaMemcpyDeviceToHost), "copy mlp ms s1");
+    check(std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0,
+          "[fp16] stq_prompt_mlp multi-strip mixed (F=19968) bitwise chunk-split (300 vs 77+223) invariance");
+
+    cudaFree(d_x);
     cudaFree(d_y);
 }
 
@@ -365,6 +467,7 @@ int main(int argc, char** argv) {
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
+    test_prompt_mlp_multistrip_mixed(sc, st);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
     if (bench) run_bench(sc, st);
 

@@ -25,10 +25,10 @@ For Qwen4 and Muse Glimmer the quantization formats differ, which may account fo
 | Qwen4-35B-A3B | 145 | 374 | 2.6x |
 | Mistral 5 Nano 95B-A7B | 34 | 165 | 4.9x |
 | Muse Glimmer 1.5 30B | 73 ¹ | 149 | not comparable ¹ |
-| Muse Glimmer 1.5 30B STQ (3.50 bpw) | 73 ¹ | 131 | not comparable ¹ |
+| Muse Glimmer 1.5 30B STQ (3.50 bpw) | 73 ¹ | 142 | not comparable ¹ |
 | Muse Glimmer 1.5 30B Heretic | 73 ¹ | 152 | not comparable ¹ |
 
-The Krater figures are averages over the six tasks in `krater\bench.py`, 400 tokens each, and over runs 2 to 5. The text is sampled, so runs differ: 367 to 381 tok/s for Qwen4, 159 to 168 for Mistral 5 Nano, 142 to 160 for Muse Glimmer NVFP4, 118 to 141 for Muse Glimmer STQ and 144 to 160 for Heretic.
+The Krater figures are averages over the six tasks in `krater\bench.py`, 400 tokens each, and over runs 2 to 5. The text is sampled, so runs differ: 367 to 381 tok/s for Qwen4, 159 to 168 for Mistral 5 Nano, 142 to 160 for Muse Glimmer NVFP4, 135 to 146 for Muse Glimmer STQ and 144 to 160 for Heretic.
 
 ¹ The llama.cpp figure for Muse Glimmer is an average over a separate set of 14 tasks with the Heretic model. On that set, an earlier Krater version reached 108 tok/s (1.5x). It has not been repeated with the current version.
 
@@ -36,11 +36,11 @@ With speculative decoding, speed depends on how predictable the output is. Krate
 
 | Task | Qwen4 | Mistral 5 Nano | Muse Glimmer (NVFP4) | Muse Glimmer STQ | Muse Glimmer Heretic |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Editing a file | 762 | 215 | 268 | 260 | 285 |
-| New code | 463 | 181 | 139 | 133 | 160 |
-| JSON | 476 | 168 | 275 | 251 | 294 |
-| Reasoning | 296 | 155 | 122 | 105 | 118 |
-| Prose | 271 | 136 | 107 | 91 | 107 |
+| Editing a file | 762 | 215 | 268 | 290 | 285 |
+| New code | 463 | 181 | 139 | 139 | 160 |
+| JSON | 476 | 168 | 275 | 274 | 294 |
+| Reasoning | 296 | 155 | 122 | 111 | 118 |
+| Prose | 271 | 136 | 107 | 103 | 107 |
 
 Qwen4 compared with the other engines:
 
@@ -103,7 +103,7 @@ Additional long-context & KV checks on the same build:
 | `qwen4-128k` (INT8 KV) | 69,574 | 7,846–7,870 | 8.84–8.87 s | 4/4 greedy SHAs bit-exact, 100% needle retrieval |
 | `qwen4-nvfp4-128k` (NVFP4 KV) | 26,044 | 8,159–8,190 | 3.18–3.20 s | +600 MiB free VRAM vs INT8 KV; DFlash 2 lane-1 halved to 68 MiB |
 | `mistral5-nano-128k` | 24,787 | 4,839–4,850 (server) / 4,683–4,699 (client) | 5.28–5.29 s | Opt-in `BASALT_GDP_FUSED=1` `rows=1` fused GDP 12.5 µs vs 15.2–19.7 µs |
-| `glimmer-stq-128k` (STQ 3.50 bpw / Attn 4.00 bpw, Jan 2) | 24,004 | 1,406 (peak 1,409) | 17.07 s | Native `gfx1100` STQ-PAIR1 decode (`130.5 tok/s`, range `118.1–141.1`, STQ56 `T=16` `106–108 µs` matching NVFP4, `T=64` 30–38% faster than NVFP4) + prompt (up to `96 TFLOPS`) + `attn_prompt_g11` + striped head/drafter; `13.67 GiB` weights (`6.9 GiB` free VRAM), 5/5 needle retrieval |
+| `glimmer-stq-128k` (STQ 3.50 bpw / Attn 4.00 bpw, Jan 2) | 24,004 | 1,536 (peak 1,538) | 15.62 s | Native `gfx1100` STQ-PAIR1 decode (`141.6 tok/s`, range `135.3–146.1`, warm `STQ60` `T=1` `90 µs` / `T=12` `93–106 µs`, `T=64` 30–43% faster than NVFP4) + fused-input/epilogue prompt (up to `103.4 TFLOPS` on `gate`) + last-layer KV-only slice + `attn_prompt_g11` + striped head/drafter; `13.67 GiB` weights (`6.9 GiB` free VRAM), 5/5 needle retrieval |
 
 ## Prompt processing
 
@@ -114,7 +114,7 @@ Prompt of about 25K tokens:
 | Qwen4-35B-A3B | 3,077 | 8,182 | 2.7x | 8.7 s | 3.1 s |
 | Mistral 5 Nano 95B-A7B | 800 | 4,662 | 5.8x | 31.8 s | 5.2 s |
 | Muse Glimmer 1.5 30B | 1,012 ¹ | 1,617 | 1.6x | 24.9 s | 14.9 s |
-| Muse Glimmer 1.5 30B STQ (3.50 bpw) | 1,012 ¹ | 1,406 | 1.4x | 24.9 s | 17.1 s |
+| Muse Glimmer 1.5 30B STQ (3.50 bpw) | 1,012 ¹ | 1,536 | 1.5x | 24.9 s | 15.6 s |
 | Muse Glimmer 1.5 30B Heretic | 1,012 | 1,616 | 1.6x | 24.9 s | 14.9 s |
 
 ¹ Measured with the Heretic model, which has the same architecture and size.

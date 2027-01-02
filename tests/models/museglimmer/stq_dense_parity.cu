@@ -606,9 +606,11 @@ void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     cudaFree(d_y);
 }
 
-// Dual gate+up split-K (E >= 12 * 128, F < 8192, 3 * F <= max_out) + boundary (max_out = 3 * F - 1) + graph capture.
+// Dual gate+up split-K (balanced E = 1536 -> splits = 3, uneven E = 1664 -> splits = 1) + room boundary + graph capture.
 void test_dual_splitk_and_graph(cudaStream_t st) {
-    constexpr int E = 1664, F = 2048;   // 13 Hadamard blocks in K, eligible for splits = 3 when max_out >= 6144
+    constexpr int F = 2048;
+    const int Es[] = {1536, 1664};   // 12 blocks (balanced splits=3) and 13 blocks (uneven -> splits=1)
+    for (int E : Es) {
     struct Case {
         const char* name;
         int gate_n, up_n, down_n;
@@ -619,7 +621,7 @@ void test_dual_splitk_and_graph(cudaStream_t st) {
         {"splitk cross-bucket 40/48/54", 40, 48, 54},
     };
     const int64_t rooms[] = {3 * F, 3 * F - 1};   // splits=3 vs splits=1 boundary
-    const std::vector<float> x64 = make_inputs(64, E, 4900);
+    const std::vector<float> x64 = make_inputs(64, E, 4900 + E);
     std::vector<float> x64_bf;
     const std::vector<uint16_t> x64_u16 = to_bf16(x64, x64_bf);
     uint16_t* d_x16 = nullptr;
@@ -660,7 +662,7 @@ void test_dual_splitk_and_graph(cudaStream_t st) {
             need_cuda(cudaStreamSynchronize(st), "sync splitk 4");
             need_cuda(cudaMemcpy(y4.data(), d_ym, y4.size() * 4, cudaMemcpyDeviceToHost), "copy splitk 4");
             const ErrorStats es = compare_vecs(y4.data(), mlp_ref.data(), mlp_ref.size());
-            check(es.agg_rel < 1.5e-3, std::string(c.name) + " room=" + std::to_string(room) +
+            check(es.agg_rel < 1.5e-3, std::string(c.name) + " E=" + std::to_string(E) + " room=" + std::to_string(room) +
                                            " parity vs f64 (agg_rel=" + std::to_string(es.agg_rel) + ")");
 
             mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 1, lsc, st);
@@ -679,7 +681,7 @@ void test_dual_splitk_and_graph(cudaStream_t st) {
                               std::memcmp(y4.data(), y16.data(), 4 * E * 4) == 0 &&
                               std::memcmp(y16.data(), y17.data(), 16 * E * 4) == 0 &&
                               std::memcmp(y17.data(), y64.data(), 17 * E * 4) == 0;
-            check(t_eq, std::string(c.name) + " room=" + std::to_string(room) + " bitwise T=1,4,16,17,64 identity");
+            check(t_eq, std::string(c.name) + " E=" + std::to_string(E) + " room=" + std::to_string(room) + " bitwise T=1,4,16,17,64 identity");
 
             if (ci == 0 && room == 3 * F) {
                 cudaGraph_t graph = nullptr;
@@ -694,7 +696,8 @@ void test_dual_splitk_and_graph(cudaStream_t st) {
                 need_cuda(cudaStreamSynchronize(st), "sync splitk graph");
                 std::vector<float> ygr(16 * E);
                 need_cuda(cudaMemcpy(ygr.data(), d_ym, ygr.size() * 4, cudaMemcpyDeviceToHost), "copy splitk graph");
-                check(std::memcmp(ygr.data(), y16.data(), 16 * E * 4) == 0, "dual split-K graph capture & replay bit-identical");
+                check(std::memcmp(ygr.data(), y16.data(), 16 * E * 4) == 0,
+                      "dual split-K E=" + std::to_string(E) + " graph capture & replay bit-identical");
                 cudaGraphExecDestroy(exec);
                 cudaGraphDestroy(graph);
             }
@@ -703,6 +706,7 @@ void test_dual_splitk_and_graph(cudaStream_t st) {
     }
     cudaFree(d_x16);
     cudaFree(d_ym);
+    }
 }
 
 }  // namespace

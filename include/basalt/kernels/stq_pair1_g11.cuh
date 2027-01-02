@@ -9,6 +9,7 @@
 
 #include "basalt/gpu/gfx11_wmma.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -76,9 +77,10 @@ struct DenseRowsArgs {
 };
 
 /// Model-agnostic prompt GEMM arguments (single matrix or dual gate+up of one rate, arbitrary M >= 1).
-/// Layout: `hi` is [n_mat][M][K] fp16 and `inv` is [n_mat][K/128][M] f32, normalized in place once via
-/// launch_prompt_normalize() (which leaves per-token max scale in inv[m][0][t]). `rows` is the full matrix height;
-/// [row0, row0 + strip_rows) is the computed strip (multiples of 128). `K` must satisfy 255 * K * 2 < 2^32.
+/// Layout: `hi` is [n_mat][M][K] fp16 on one scale a token, max scales in the first M of each matrix's [K/128][M] f32 `inv`
+/// (launch_prompt_input() writes both; activations scaled by 128-block take launch_prompt_normalize() once, in place).
+/// `rows` is the full matrix height; [row0, row0 + strip_rows) is the computed strip (multiples of 128), its first row at
+/// `out` [n_mat][M][ld_y] f32. `K` must satisfy 255 * K * 2 < 2^32.
 struct PromptGemmArgs {
     const uint32_t* w0;
     const uint32_t* w1;
@@ -87,7 +89,35 @@ struct PromptGemmArgs {
     float* out;
     int64_t ld_y;
     int K, M, row0, strip_rows, n, n_mat, rows;
+    /// Output Hadamard-128 times svh (fp16, of the whole matrix) in the product itself; null: the plain sums.
+    const uint16_t* svh0 = nullptr;
+    const uint16_t* svh1 = nullptr;
+    /// With `gate` (the finished gate rows of this strip, [M][ld_y] f32; n_mat 1, svh0 set): h = silu(gate) * y instead of y.
+    /// h goes to glu_f32 / glu_bf16 ([M][rows], null: not) and, with next_suh, through the next product's input Hadamard
+    /// into next_hi [M][rows] and next_inv [rows/128][M], scaled by 128-block. `out` is unused.
+    const float* gate = nullptr;
+    float* glu_f32 = nullptr;
+    uint16_t* glu_bf16 = nullptr;
+    const uint16_t* next_suh = nullptr;
+    __half* next_hi = nullptr;
+    float* next_inv = nullptr;
 };
+
+/// Input stage of up to two prompt products over the same rows: x [M][K] f32 or bf16, with norm_w first brought to
+/// rms 1 and times norm_w, then Hadamard-128 of x * suh in fp16 on one power-of-two scale a token.
+struct PromptInputArgs {
+    const void* x;
+    const float* norm_w;
+    const uint16_t* suh0;
+    const uint16_t* suh1;
+    __half* hi;
+    float* inv;
+    float eps;
+    int K, M;
+    bool x_bf16;
+};
+constexpr int kInputThreads = 1024;   // what the sum of squares' order depends on
+constexpr int kInputHeld = 8;         // values a thread holds: K up to 8192
 
 inline bool env_enabled() {
     static const bool on = [] {
@@ -124,61 +154,61 @@ inline bool available() {
 //     not aligned to their size are split and cost 40 ns.
 //   - Dependent instructions back to back stall the whole SIMD, so eight codewords go through the decoder interleaved.
 
-/// Partial sums over K a decode launch writes. Small matrices give too few blocks to fill the card evenly (208 blocks on
-/// 48 WGPs); three K parts do. Depends on the shape and the caller's room only, never on T: rows stay bit-identical.
+/// Partial sums over K a decode launch writes. A matrix of few rows gives too few blocks to fill the card evenly (208 blocks
+/// on 48 WGPs); three K parts do, but only if their 12 waves get equal shares of K (32 Hadamard blocks over 12 waves: 2 or 3
+/// each, 25 % slower than one part). Depends on the shape and the caller's room only, never on T: rows stay bit-identical.
 inline int dense_splits(int64_t rows, int64_t K, int64_t max_rows_room) {
-    return rows < 8192 && K >= 12 * kHad && 3 * rows <= max_rows_room ? 3 : 1;
+    const int64_t nb = K / kHad;
+    const bool even = nb >= 96 || (nb >= 12 && nb % 12 == 0);
+    return rows < 8192 && even && 3 * rows <= max_rows_room ? 3 : 1;
 }
 
 /// Bit windows of the 4 codewords (16 bits each) a lane decodes: group g of a row is codewords {2g, 2g+4, 2g+1, 2g+5},
-/// the order of the activations' 16-byte pieces. Word h0 holds the first one's end, d[] the distances to the others'.
+/// the order of the activations' 16-byte pieces. The first two and the last two each lie in one 32-bit window (they end at
+/// most 8 bits apart): h[j] is the word the later one of pair j ends in, sh[j] its distance to that word's end, back[j] the
+/// bits from there to the earlier one.
 struct Pair1Windows {
-    int h0;
-    int d[4], sh[4];
+    int h[2], sh[2], back[2];
 };
 __host__ __device__ constexpr Pair1Windows pair1_windows(int n, int row, int g) {
     Pair1Windows w{};
     const int r_lo = row & 7, hi_row = (row >> 3) & 1;
-    for (int i = 0; i < 4; ++i) {
-        const int s = 2 * g + (i >> 1);
-        const int e = pair1_step_end(n, 8 * (r_lo * 4 + s) - 1) + pair1_step_end(n, (hi_row ? 5 : 1) + ((i & 1) ? 2 : 0));
-        const int h = (e - 1) >> 5;
-        if (i == 0) w.h0 = h;
-        w.d[i] = h - w.h0;
-        w.sh[i] = ((h + 1) << 5) - e;
+    for (int j = 0; j < 2; ++j) {
+        const int at = pair1_step_end(n, 8 * (r_lo * 4 + 2 * g + j) - 1);
+        const int first = at + pair1_step_end(n, hi_row ? 5 : 1), second = at + pair1_step_end(n, hi_row ? 7 : 3);
+        w.h[j] = (second - 1) >> 5;
+        w.sh[j] = ((w.h[j] + 1) << 5) - second;
+        w.back[j] = second - first;
     }
     return w;
 }
-__host__ __device__ constexpr int pair1_dmin(int n, int i) {
-    int r = 9;
+/// Every lane's second window ends one word after its first: three words in a row serve both.
+__host__ __device__ constexpr bool pair1_chained(int n) {
     for (int l = 0; l < 32; ++l) {
-        const int d = pair1_windows(n, l & 15, l >> 4).d[i];
-        if (d < r) r = d;
+        const Pair1Windows w = pair1_windows(n, l & 15, l >> 4);
+        if (w.h[1] != w.h[0] + 1) return false;
     }
-    return r;
+    return true;
 }
-__host__ __device__ constexpr int pair1_dmax(int n, int i) {
-    int r = 0;
-    for (int l = 0; l < 32; ++l) {
-        const int d = pair1_windows(n, l & 15, l >> 4).d[i];
-        if (d > r) r = d;
-    }
-    return r;
+/// Some lane's second window starts before the band's first word (the band is a ring).
+__host__ __device__ constexpr bool pair1_second_wraps(int n) {
+    for (int l = 0; l < 32; ++l)
+        if (pair1_windows(n, l & 15, l >> 4).h[1] == 0) return true;
+    return false;
 }
 
 #if defined(BASALT_HIP_GFX11)
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
 using v2h = _Float16 __attribute__((ext_vector_type(2)));
-using u32x3 = uint32_t __attribute__((ext_vector_type(3)));
 struct U32x2A4 { uint32_t x, y; };
-struct U32x3A4 { uint32_t x, y, z; };
 static_assert(alignof(U32x2A4) == 4 && sizeof(U32x2A4) == 8);
-static_assert(alignof(U32x3A4) == 4 && sizeof(U32x3A4) == 12);
 
-// Global load at a uniform base plus a lane's 32-bit byte offset.
+// Global load at a uniform base plus a lane's 32-bit byte offset. The asm keeps the offset's widening beside the load: moved
+// out of a loop, the address no longer matches the scalar base + vector offset form and costs two dependent additions a load.
 template<class T>
 __device__ __forceinline__ T load_at(const char* base, uint32_t off) {
+    asm("" : "+v"(off));
     return *(const __attribute__((address_space(1))) T*) ((const __attribute__((address_space(1))) char*) base + (size_t) off);
 }
 __device__ __forceinline__ uint32_t wave_uniform(uint32_t v) { return __builtin_amdgcn_readfirstlane(v); }
@@ -330,83 +360,77 @@ __device__ __forceinline__ void pair1_decode8(uint32_t (&cw)[8], uint32_t (&v)[8
     }
 }
 
-// One lane's view of a band-pair tile ([2 bands][N/2] u32): the words of its 4 codewords in each band.
-template<int N>
+// One lane's words of a band-pair tile ([2 bands][N/2] u32): each window's two, in each band.
 struct BandPair {
-    u32x3 v[2];       // words h0..h0 + 2
-    uint32_t e[2];    // word h0 - 1 (the band is a ring)
+    uint32_t prev[2], x[2], y[2], z[2];   // first window: prev, x; second: y, z (chained: x, y)
 };
 
 template<int N>
 struct Pair1Lane {
     static constexpr int W = N / 2;
-    static constexpr int kWords = pair1_dmax(N, 3) + 1;
-    uint32_t off_v, off_e, sh[4];
-    bool far[4];
-    int h0;
+    static constexpr bool kChained = pair1_chained(N), kWraps = pair1_second_wraps(N);
+    uint32_t off_prev, off_x, off_y, off_z, sh[2], back[2];
 
     __device__ __forceinline__ Pair1Lane(int row, int g) {
         const Pair1Windows w = pair1_windows(N, row, g);
-        h0 = w.h0;
-        off_v = (uint32_t) w.h0 * 4u;
-        off_e = (uint32_t) (w.h0 == 0 ? W - 1 : w.h0 - 1) * 4u;
+        off_x = (uint32_t) w.h[0] * 4u;
+        off_prev = (uint32_t) (w.h[0] == 0 ? W - 1 : w.h[0] - 1) * 4u;
+        off_z = (uint32_t) w.h[1] * 4u;
+        off_y = (uint32_t) (w.h[1] == 0 ? W - 1 : w.h[1] - 1) * 4u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            sh[i] = (uint32_t) w.sh[i];
-            far[i] = w.d[i] > pair1_dmin(N, i);
-        }
+        for (int j = 0; j < 2; ++j) sh[j] = (uint32_t) w.sh[j], back[j] = (uint32_t) w.back[j];
     }
 
-    // LAST: the matrix's last tile, where the wide read could pass the end of the allocation by up to two words.
-    template<bool LAST>
-    __device__ __forceinline__ void load(BandPair<N>& t, const char* tile) const {
+    // Only words of the band: nothing past the end of the matrix is read.
+    __device__ __forceinline__ void load(BandPair& t, const char* tile) const {
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const char* p = tile + q * W * 4;
-            if constexpr (LAST) {
-                t.v[q].x = load_at<uint32_t>(p, off_v);
-                if constexpr (kWords > 1) t.v[q].y = load_at<uint32_t>(p, (uint32_t) min(h0 + 1, W - 1) * 4u);
-                if constexpr (kWords > 2) t.v[q].z = load_at<uint32_t>(p, (uint32_t) min(h0 + 2, W - 1) * 4u);
-            } else if constexpr (kWords == 3) {
-                const U32x3A4 u = load_at<U32x3A4>(p, off_v);
-                t.v[q] = {u.x, u.y, u.z};
-            } else if constexpr (kWords == 2) {
-                const U32x2A4 u = load_at<U32x2A4>(p, off_v);
-                t.v[q].x = u.x;
-                t.v[q].y = u.y;
+            t.prev[q] = load_at<uint32_t>(p, off_prev);
+            if constexpr (kChained) {
+                const U32x2A4 u = load_at<U32x2A4>(p, off_x);
+                t.x[q] = u.x, t.y[q] = u.y;
             } else {
-                t.v[q].x = load_at<uint32_t>(p, off_v);
+                t.x[q] = load_at<uint32_t>(p, off_x);
+                if constexpr (kWraps) {
+                    t.y[q] = load_at<uint32_t>(p, off_y);
+                    t.z[q] = load_at<uint32_t>(p, off_z);
+                } else {
+                    const U32x2A4 u = load_at<U32x2A4>(p, off_y);
+                    t.y[q] = u.x, t.z[q] = u.y;
+                }
             }
-            t.e[q] = load_at<uint32_t>(p, off_e);
         }
     }
 
-    template<int I>
-    static __device__ __forceinline__ uint32_t word(const BandPair<N>& t, int q) {
-        if constexpr (I == 0) return t.e[q];
-        else if constexpr (I == 1) return t.v[q].x;
-        else if constexpr (I == 2) return t.v[q].y;
-        else return t.v[q].z;
-    }
-    template<int I>
-    __device__ __forceinline__ uint32_t window(const BandPair<N>& t, int q) const {
-        constexpr int lo = pair1_dmin(N, I), hi = pair1_dmax(N, I);
-        static_assert(hi - lo <= 1, "a window lies in one of two word pairs");
-        uint32_t a = word<lo>(t, q), b = word<lo + 1>(t, q);
-        if constexpr (hi != lo) {
-            a = far[I] ? word<lo + 1>(t, q) : a;
-            b = far[I] ? word<lo + 2>(t, q) : b;
-        }
-        return __funnelshift_r(b, a, sh[I]);
-    }
     template<bool EXCHANGE>
-    __device__ __forceinline__ void decode(const BandPair<N>& t, uint32_t (&mine)[8], uint32_t (&other)[8]) const {
+    __device__ __forceinline__ void decode(const BandPair& t, uint32_t (&mine)[8], uint32_t (&other)[8]) const {
         constexpr Pair1Row r = pair1_row(N);
-        other[0] = window<0>(t, 0), other[1] = window<1>(t, 0), other[2] = window<2>(t, 0), other[3] = window<3>(t, 0);
-        other[4] = window<0>(t, 1), other[5] = window<1>(t, 1), other[6] = window<2>(t, 1), other[7] = window<3>(t, 1);
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const uint32_t a = __funnelshift_r(t.x[q], t.prev[q], sh[0]);
+            const uint32_t b = kChained ? __funnelshift_r(t.y[q], t.x[q], sh[1]) : __funnelshift_r(t.z[q], t.y[q], sh[1]);
+            other[4 * q] = a >> back[0], other[4 * q + 1] = a, other[4 * q + 2] = b >> back[1], other[4 * q + 3] = b;
+        }
         pair1_decode8<EXCHANGE>(other, mine, r, pair1_mask1_rot3(r));
     }
 };
+
+// The value of lane ^ O inside a wave half (O = 1, 2, 4, 8).
+template<int O>
+__device__ __forceinline__ float half_xor(float v) {
+    constexpr uint32_t lo = O == 1 ? 0x67452301u : O == 2 ? 0x54761032u : O == 4 ? 0x32107654u : 0xfedcba98u;
+    constexpr uint32_t hi = O == 1 ? 0xefcdab89u : O == 2 ? 0xdcfe98bau : O == 4 ? 0xba98fedcu : 0x76543210u;
+    const uint32_t u = __float_as_uint(v);
+    return __uint_as_float(__builtin_amdgcn_permlane16(u, u, lo, hi, false, false));
+}
+// One butterfly: the upper partner gets other - v, the lower v + other (sgn -1 / +1; exact, one rounding).
+__device__ __forceinline__ float butterfly(float v, float other, float sgn) { return fmaf(v, sgn, other); }
+
+// A 128-block's power-of-two scale: |v| * scale <= 64, and its inverse (0 for an all-zero block).
+__device__ __forceinline__ float block_inverse(float amax) {
+    return amax >= 0x1p-100f ? __uint_as_float((((__float_as_uint(amax) >> 23) & 0xffu) - 5u) << 23) : 0.f;
+}
 
 // A token's 16 activations, the two 16-byte pieces in the order of this wave half: every load covers 512 bytes in a row.
 __device__ __forceinline__ v16h load_x16(const char* tile, uint32_t off0, uint32_t off1) {
@@ -437,7 +461,7 @@ __global__ void __launch_bounds__(32 * kDenseWaves) stq_dense_g11_kernel(DenseAr
     constexpr int kToks = 16 * G;
     __shared__ float part[kDenseWaves][kToks][32];
     const int wave = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31), col = lane & 15, half = lane >> 4;
-    const int pairs = a.rows / 32, pb = (int) blockIdx.x, split = (int) blockIdx.y, tok0 = (int) blockIdx.z * kToks;
+    const int pb = (int) blockIdx.x, split = (int) blockIdx.y, tok0 = (int) blockIdx.z * kToks;
     // Lanes of the half's parity carry their row in operand A; the neighbor lane decodes the row's other group.
     const bool carries = ((lane ^ half) & 1) == 0;
     const Pair1Lane<N> pl((lane & 14) | half, carries ? half : half ^ 1);
@@ -457,17 +481,16 @@ __global__ void __launch_bounds__(32 * kDenseWaves) stq_dense_g11_kernel(DenseAr
     }
 
     if (b0 < b1) {
-        auto run = [&](auto last) {
-            constexpr bool LAST = decltype(last)::value;
+        {
             const char* w = (const char*) (a.w + ((size_t) pb * (size_t) (a.K / 16) + (size_t) (b0 * 8)) * (size_t) N);
             const char* x = (const char*) a.hi + (size_t) (b0 * 8) * (size_t) a.T * 32u;
             const char* inv = (const char*) (a.inv + (size_t) b0 * (size_t) a.T);
             const int x_step = a.T * 32;
             int left = (b1 - b0) * 8 - 1;
-            BandPair<N> wt[PF];
+            BandPair wt[PF];
             v16h xt[PF][G];
             auto load = [&](int p) {   // past the wave's last tile: that one again
-                pl.template load<LAST>(wt[p], w);
+                pl.load(wt[p], w);
 #pragma unroll
                 for (int g = 0; g < G; ++g) xt[p][g] = load_x16(x, off_x[g] + 16u * half, off_x[g] + 16u * (half ^ 1));
                 const bool more = left > 0;
@@ -491,7 +514,7 @@ __global__ void __launch_bounds__(32 * kDenseWaves) stq_dense_g11_kernel(DenseAr
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int p = i % PF;
-                    const BandPair<N> cur = wt[p];
+                    const BandPair cur = wt[p];
                     v16h xc[G];
 #pragma unroll
                     for (int g = 0; g < G; ++g) xc[g] = xt[p][g];
@@ -515,14 +538,11 @@ __global__ void __launch_bounds__(32 * kDenseWaves) stq_dense_g11_kernel(DenseAr
                 for (int g = 0; g < G; ++g)
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        // 4096 (exact) before inv: no overflow for extreme scales
-                        sum0[g][j] = fmaf(blk0[g][j] * 4096.0f, s[g], sum0[g][j]);
-                        sum1[g][j] = fmaf(blk1[g][j] * 4096.0f, s[g], sum1[g][j]);
+                        sum0[g][j] = fmaf(blk0[g][j], s[g], sum0[g][j]);
+                        sum1[g][j] = fmaf(blk1[g][j], s[g], sum1[g][j]);
                     }
             }
-        };
-        if (wave_uniform((uint32_t) (pb == pairs - 1 && b1 == nb))) run(std::true_type{});
-        else run(std::false_type{});
+        }
     }
 
     const int toks = min(kToks, a.T - tok0);
@@ -544,7 +564,7 @@ __global__ void __launch_bounds__(32 * kDenseWaves) stq_dense_g11_kernel(DenseAr
         float v = part[0][c][q];
 #pragma unroll
         for (int w = 1; w < kDenseWaves; ++w) v += part[w][c][q];
-        out[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
+        out[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v * 4096.0f;   // the decoder's factor, exact
     }
 #else
     (void) a;
@@ -617,6 +637,94 @@ inline void launch_prompt_normalize(__half* hi, float* inv, int K, int M, int n_
     stq_prompt_normalize_g11_kernel<128><<<dim3((unsigned) M, (unsigned) n_mat), dim3(128), 0, st>>>(hi, inv, K, M);
 }
 
+// A token a block: every value of the row stays in registers from the norm to the scaled fp16, so memory sees one read and
+// one write. 8 groups of 128 threads, a Hadamard block each at a time; token-local.
+template<bool NORM>
+__global__ void __launch_bounds__(kInputThreads) stq_prompt_input_g11_kernel(PromptInputArgs a) {
+#if defined(BASALT_HIP_GFX11)
+    __shared__ float sm[kInputThreads];
+    __shared__ float part[kInputThreads / 32];
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, i = tid & 127;
+    const int t = (int) blockIdx.x, m = (int) blockIdx.y, nb = a.K / kHad, live = (nb - (tid >> 7) + 7) >> 3;
+    const size_t row = (size_t) t * (size_t) a.K;
+    float v[kInputHeld];
+#pragma unroll
+    for (int j = 0; j < kInputHeld; ++j) {
+        const size_t at = row + (size_t) (tid + j * kInputThreads);
+        if (j >= live) v[j] = 0.f;
+        else if (a.x_bf16) v[j] = __uint_as_float((uint32_t) ((const uint16_t*) a.x)[at] << 16);
+        else v[j] = ((const float*) a.x)[at];
+    }
+    float scale = 1.f;
+    if constexpr (NORM) {
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < kInputHeld; ++j) ss += v[j] * v[j];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if (lane == 0) part[warp] = ss;
+        lds_barrier();
+        ss = 0.f;
+#pragma unroll
+        for (int w = 0; w < kInputThreads / 32; ++w) ss += part[w];
+        lds_barrier();
+        scale = 1.0f / sqrtf(ss / (float) a.K + a.eps);
+    }
+    const uint16_t* suh = m == 0 ? a.suh0 : a.suh1;
+    const float s1 = i & 1 ? -1.f : 1.f, s2 = i & 2 ? -1.f : 1.f, s4 = i & 4 ? -1.f : 1.f, s8 = i & 8 ? -1.f : 1.f;
+    const float s16 = i & 16 ? -1.f : 1.f, s32 = i & 32 ? -1.f : 1.f, s64 = i & 64 ? -1.f : 1.f;
+    float top = 0.f;
+#pragma unroll
+    for (int j = 0; j < kInputHeld; ++j) {
+        if (j >= live) continue;
+        const int at = tid + j * kInputThreads;
+        float u = v[j];
+        if constexpr (NORM) u = u * scale * a.norm_w[at];
+        u *= __half2float(reinterpret_cast<const __half*>(suh)[at]);
+        u = butterfly(u, half_xor<1>(u), s1);
+        u = butterfly(u, half_xor<2>(u), s2);
+        u = butterfly(u, half_xor<4>(u), s4);
+        u = butterfly(u, half_xor<8>(u), s8);
+        u = butterfly(u, __shfl_xor_sync(0xffffffffu, u, 16), s16);
+        v[j] = u;
+    }
+#pragma unroll
+    for (int j = 0; j < kInputHeld; ++j) {   // strides 32 and 64 from one exchange
+        sm[tid] = v[j];
+        lds_barrier();
+        const float mine = butterfly(v[j], sm[tid ^ 32], s32), other = butterfly(sm[tid ^ 64], sm[tid ^ 96], s32);
+        v[j] = butterfly(mine, other, s64) * 0.08838834764831845f;
+        lds_barrier();
+        top = fmaxf(top, fabsf(v[j]));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    if (lane == 0) part[warp] = top;
+    lds_barrier();
+    top = 0.f;
+#pragma unroll
+    for (int w = 0; w < kInputThreads / 32; ++w) top = fmaxf(top, part[w]);
+    const float inv = block_inverse(top), s = inv > 0.f ? 1.f / inv : 0.f;
+    __half* out = a.hi + ((size_t) m * (size_t) a.M + (size_t) t) * (size_t) a.K;
+    const int at = (i & ~15) + ((i & 7) >> 1) * 4 + (i & 1) + ((i >> 3) & 1) * 2 - i;   // order of the matrix unit's operand
+#pragma unroll
+    for (int j = 0; j < kInputHeld; ++j)
+        if (j < live) out[tid + j * kInputThreads + at] = __float2half_rn(v[j] * s);
+    if (tid == 0) a.inv[(size_t) m * (size_t) nb * (size_t) a.M + (size_t) t] = inv;
+#else
+    (void) a;
+#endif
+}
+
+/// Whether launch_prompt_input takes rows of K values.
+inline bool prompt_input_fits(int64_t K) { return K % kHad == 0 && K <= (int64_t) kInputHeld * kInputThreads; }
+
+inline void launch_prompt_input(const PromptInputArgs& a, cudaStream_t st) {
+    const dim3 grid((unsigned) a.M, a.suh1 ? 2u : 1u);
+    if (a.norm_w) stq_prompt_input_g11_kernel<true><<<grid, dim3(kInputThreads), 0, st>>>(a);
+    else stq_prompt_input_g11_kernel<false><<<grid, dim3(kInputThreads), 0, st>>>(a);
+}
+
 // Prompt GEMM: a block is NT * 4 waves over 64 * NT tokens x 128 rows, 64 values of K a step. The block reads every
 // activation and decodes every weight once into shared memory; a wave multiplies 64 tokens x 32 rows (8 products a tile).
 // Activations are operand A, so only half the lanes read them. The next step's loads run beside this step's products.
@@ -643,7 +751,6 @@ __global__ void __launch_bounds__(128 * NT) stq_prompt_g11_kernel(PromptGemmArgs
 
     const int kt_n = a.K / 16, steps = kt_n / KS;
     const int pb0 = (a.row0 >> 5) + block_r * NR;
-    const bool last_rows = wave_uniform((uint32_t) (pb0 + NR >= a.rows / 32));
     const Pair1Lane<N> pl(l16, half);
     const char* w_base = (const char*) ((m == 0 ? a.w0 : a.w1) + (size_t) pb0 * (size_t) kt_n * (size_t) N);
     const char* x_base = (const char*) (a.hi + ((size_t) m * (size_t) a.M + (size_t) t0) * (size_t) a.K);
@@ -673,14 +780,13 @@ __global__ void __launch_bounds__(128 * NT) stq_prompt_g11_kernel(PromptGemmArgs
 #pragma unroll
     for (int i = 0; i < 4; ++i) acc[i][0] = acc[i][1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    BandPair<N> wt_raw[kPairs];
+    BandPair wt_raw[kPairs];
     uint4 x_raw[4];
     auto load = [&](int s) {
 #pragma unroll
         for (int j = 0; j < kPairs; ++j) {
             const char* p = wave_uniform(w_base + ((size_t) w_pair[j] * (size_t) kt_n + (size_t) (s * KS + w_kt[j])) * (size_t) (N * 4));
-            if (last_rows && s == steps - 1) pl.template load<true>(wt_raw[j], p);
-            else pl.template load<false>(wt_raw[j], p);
+            pl.load(wt_raw[j], p);
         }
         const char* x = wave_uniform(x_base + (size_t) s * (size_t) (KS * 32));
 #pragma unroll
@@ -735,19 +841,144 @@ __global__ void __launch_bounds__(128 * NT) stq_prompt_g11_kernel(PromptGemmArgs
         lds_barrier();
     }
 
-    float* out = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y + (size_t) (block_r * kRows + wr * 32 + l16);
     const float* tok_max = a.inv + (size_t) m * (size_t) (a.K / kHad) * (size_t) a.M;
+    const size_t r_out = (size_t) (block_r * kRows + wr * 32 + l16);   // and the row 16 further
+    float* out = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
+    const uint16_t* svh = m == 0 ? a.svh0 : a.svh1;
+    if (svh == nullptr) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int t = t0 + wt * 64 + i * 16 + 2 * q + half;
+                if (t < a.M) {
+                    const float mx = tok_max[t];
+                    out[(size_t) t * (size_t) a.ld_y + r_out] = (acc[i][0][q] * 4096.0f) * mx;
+                    out[(size_t) t * (size_t) a.ld_y + r_out + 16] = (acc[i][1][q] * 4096.0f) * mx;
+                }
+            }
+        return;
+    }
+    // The block holds whole Hadamard blocks of 128 rows: strides 1..8 between lanes, 16 between a lane's two rows, 32 and 64
+    // between waves through the shared memory the activations no longer need, 16 tokens a wave at a time.
+    float4(*ex)[NR][4][32] = reinterpret_cast<float4(*)[NR][4][32]>(&sx[0][0][0][0]);   // [NT][NR][4][32]
+    const float s1 = l16 & 1 ? -1.f : 1.f, s2 = l16 & 2 ? -1.f : 1.f, s4 = l16 & 4 ? -1.f : 1.f, s8 = l16 & 8 ? -1.f : 1.f;
+    const float s32 = wr & 1 ? -1.f : 1.f, s64 = wr & 2 ? -1.f : 1.f;
+    const auto columns = [&](float (&v)[2][8]) {
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            const int t = t0 + wt * 64 + i * 16 + 2 * q + half;
-            if (t < a.M) {
-                const float mx = tok_max[t];
-                out[(size_t) t * (size_t) a.ld_y] = (acc[i][0][q] * 4096.0f) * mx;
-                out[(size_t) t * (size_t) a.ld_y + 16] = (acc[i][1][q] * 4096.0f) * mx;
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float u = v[j][q];
+                u = butterfly(u, half_xor<1>(u), s1);
+                u = butterfly(u, half_xor<2>(u), s2);
+                u = butterfly(u, half_xor<4>(u), s4);
+                v[j][q] = butterfly(u, half_xor<8>(u), s8);
+            }
+            const float lo = v[0][q], hi = v[1][q];
+            v[0][q] = lo + hi, v[1][q] = lo - hi;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float* p = &v[c >> 1][(c & 1) * 4];
+            ex[wt][wr][c][lane] = make_float4(p[0], p[1], p[2], p[3]);
+        }
+        lds_barrier();
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            __builtin_amdgcn_sched_barrier(0);   // few registers at a time: from 193 on a WGP holds one block, not two
+            const float4 x1 = ex[wt][wr ^ 1][c][lane], x2 = ex[wt][wr ^ 2][c][lane], x3 = ex[wt][wr ^ 3][c][lane];
+            const float o1[4] = {x1.x, x1.y, x1.z, x1.w}, o2[4] = {x2.x, x2.y, x2.z, x2.w}, o3[4] = {x3.x, x3.y, x3.z, x3.w};
+            float* p = &v[c >> 1][(c & 1) * 4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                p[e] = butterfly(butterfly(p[e], o1[e], s32), butterfly(o2[e], o3[e], s32), s64) * 0.08838834764831845f;
+        }
+        lds_barrier();
+    };
+    const size_t r_mat = (size_t) a.row0 + r_out;
+    const float sv[2] = {__half2float(reinterpret_cast<const __half*>(svh)[r_mat]),
+                         __half2float(reinterpret_cast<const __half*>(svh)[r_mat + 16])};
+    float ns[2] = {0.f, 0.f};
+    if (a.next_suh) {
+        ns[0] = __half2float(reinterpret_cast<const __half*>(a.next_suh)[r_mat]);
+        ns[1] = __half2float(reinterpret_cast<const __half*>(a.next_suh)[r_mat + 16]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tb = t0 + wt * 64 + i * 16 + half;
+        float v[2][8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            __builtin_amdgcn_sched_barrier(0);
+            const float mx = tok_max[min(tb + 2 * q, a.M - 1)];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) v[j][q] = (acc[i][j][q] * 4096.0f) * mx;
+        }
+        columns(v);
+        if (a.gate == nullptr) {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                __builtin_amdgcn_sched_barrier(0);
+                const int t = tb + 2 * q;
+                if (t >= a.M) continue;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) out[(size_t) t * (size_t) a.ld_y + r_out + (size_t) (16 * j)] = v[j][q] * sv[j];
+            }
+            continue;
+        }
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            __builtin_amdgcn_sched_barrier(0);
+            const size_t t = (size_t) min(tb + 2 * q, a.M - 1);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float g = a.gate[t * (size_t) a.ld_y + r_out + (size_t) (16 * j)];
+                const float h = (g / (1.0f + expf(-g))) * (v[j][q] * sv[j]);
+                if (tb + 2 * q < a.M) {
+                    const size_t at = t * (size_t) a.rows + r_mat + (size_t) (16 * j);
+                    if (a.glu_f32) a.glu_f32[at] = h;
+                    if (a.glu_bf16) a.glu_bf16[at] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
+                }
+                v[j][q] = h * ns[j];
             }
         }
+        if (a.next_suh == nullptr) continue;
+        columns(v);
+        // each token's largest value over its 128 rows, then fp16 on its scale
+        float top[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            float mx = fmaxf(fabsf(v[0][q]), fabsf(v[1][q]));
+            mx = fmaxf(mx, half_xor<1>(mx));
+            mx = fmaxf(mx, half_xor<2>(mx));
+            mx = fmaxf(mx, half_xor<4>(mx));
+            top[q] = fmaxf(mx, half_xor<8>(mx));
+        }
+        ex[wt][wr][0][lane] = make_float4(top[0], top[1], top[2], top[3]);
+        ex[wt][wr][1][lane] = make_float4(top[4], top[5], top[6], top[7]);
+        lds_barrier();
+#pragma unroll
+        for (int w = 1; w < NR; ++w) {
+            const float4 x = ex[wt][wr ^ w][0][lane], y = ex[wt][wr ^ w][1][lane];
+            const float o[8] = {x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w};
+#pragma unroll
+            for (int q = 0; q < 8; ++q) top[q] = fmaxf(top[q], o[q]);
+        }
+        lds_barrier();
+        const size_t at0 = (r_mat & ~(size_t) 15) + (size_t) (((l16 & 7) >> 1) * 4 + (l16 & 1) + (l16 >> 3) * 2);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            __builtin_amdgcn_sched_barrier(0);
+            const int t = tb + 2 * q;
+            if (t >= a.M) continue;
+            const float inv = block_inverse(top[q]), s = inv > 0.f ? 1.f / inv : 0.f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) a.next_hi[(size_t) t * (size_t) a.rows + at0 + (size_t) (16 * j)] = __float2half_rn(v[j][q] * s);
+            if (wr == 0 && l16 == 0) a.next_inv[(r_mat >> 7) * (size_t) a.M + (size_t) t] = inv;
+        }
+    }
 #else
     (void) a;
 #endif
@@ -760,7 +991,9 @@ inline void launch_prompt_gemm(const PromptGemmArgs& a, cudaStream_t st) {
         const auto grid = [&](int toks) {
             return dim3((unsigned) (a.n_mat * (a.strip_rows / 128)), (unsigned) ((a.M + toks - 1) / toks));
         };
-        if (a.M > 128) stq_prompt_g11_kernel<N, 4><<<grid(256), dim3(512), 0, st>>>(a);
+        // 256 tokens a block cost less a token, 128 fill the card better where the blocks are few.
+        const bool wide = a.M > (a.strip_rows < 8192 ? 1024 : 256);
+        if (wide) stq_prompt_g11_kernel<N, 4><<<grid(256), dim3(512), 0, st>>>(a);
         else stq_prompt_g11_kernel<N, 2><<<grid(128), dim3(256), 0, st>>>(a);
     });
 }

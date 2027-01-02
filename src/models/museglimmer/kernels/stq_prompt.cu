@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <stdexcept>
 #include <string>
 
@@ -180,7 +181,6 @@ struct PromptGemmArgs {
     int64_t ld_y;
     int K, M, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
-    int rows;   // of the whole matrix
 };
 
 constexpr int kPromptWarps = 8;
@@ -456,27 +456,8 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
     if (M < 1 || M > sc.max_rows) throw std::invalid_argument("stq_prompt: M outside 1..max_rows");
 }
 
-// The gfx11 products take each token's activations on one scale: once, in place, when a chunk's `hi` is complete.
-void normalize_g11([[maybe_unused]] __half* hi, [[maybe_unused]] float* inv, [[maybe_unused]] int K, [[maybe_unused]] int M,
-                   [[maybe_unused]] int n_mat, [[maybe_unused]] cudaStream_t st) {
-#if defined(BASALT_BACKEND_HIP)
-    if (!basalt::kernels::stq_g11::available()) return;
-    basalt::kernels::stq_g11::launch_prompt_normalize(hi, inv, K, M, n_mat, st);
-    check_cuda("stq_prompt_normalize_g11");
-#endif
-}
-
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
-#if defined(BASALT_BACKEND_HIP)
-    if (basalt::kernels::stq_g11::available()) {
-        const basalt::kernels::stq_g11::PromptGemmArgs ga{a.w0, a.w1, a.hi, a.inv, a.out, a.ld_y, a.K, a.M,
-                                                          a.row0, a.strip_rows, a.n, a.n_mat, a.rows};
-        basalt::kernels::stq_g11::launch_prompt_gemm(ga, st);
-        check_cuda("stq_prompt_g11");
-        return;
-    }
-#endif
     const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     const dim3 blk(32 * kPromptWarps);
     switch (a.n) {
@@ -511,9 +492,97 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
-    a.rows = (int) m0.rows;
     return a;
 }
+
+#if defined(BASALT_BACKEND_HIP)
+// ---- Native gfx1100 path (stq_pair1_g11.cuh): input stage, product and output Hadamard without intermediate buffers ----
+
+namespace g11 = basalt::kernels::stq_g11;
+
+g11::PromptGemmArgs g11_args(const StqDenseMat& m, const __half* hi, const float* inv, float* out, int64_t ld_y, int M,
+                             int row0, int strip_rows) {
+    g11::PromptGemmArgs a{};
+    a.w0 = reinterpret_cast<const uint32_t*>(m.trellis);
+    a.hi = hi;
+    a.inv = inv;
+    a.out = out;
+    a.ld_y = ld_y;
+    a.K = (int) m.K;
+    a.M = M;
+    a.row0 = row0;
+    a.strip_rows = strip_rows;
+    a.n = m.rate_n;
+    a.n_mat = 1;
+    a.rows = (int) m.rows;
+    a.svh0 = m.svh;
+    return a;
+}
+
+void g11_gemm(const StqDenseMat& m, const void* x, bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
+              int row0, int strip_rows, const StqPromptScratch& sc, cudaStream_t st) {
+    const bool wide = m.K > sc.max_e;
+    __half* hi = reinterpret_cast<__half*>(wide ? sc.hi_down : sc.hi_in);
+    float* inv = wide ? sc.inv_down : sc.inv_in;
+    if (g11::prompt_input_fits(m.K)) {
+        g11::launch_prompt_input({x, norm_w, m.suh, nullptr, hi, inv, eps, (int) m.K, M, x_bf16}, st);
+    } else {
+        stq_prompt_in_kernel<<<dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st>>>(x, x_bf16, m.suh, m.suh, hi,
+                                                                                                inv, (int) m.K, M);
+        g11::launch_prompt_normalize(hi, inv, (int) m.K, M, 1, st);
+    }
+    check_cuda("stq_prompt_input_g11");
+    g11::launch_prompt_gemm(g11_args(m, hi, inv, y + row0, ld_y, M, row0, strip_rows), st);
+    check_cuda("stq_prompt_g11");
+}
+
+// gate + up + SwiGLU into y_f32 / act_h and, with down_suh, `down`'s scaled input. Per strip the gate's finished rows go to
+// memory and up's product reads them in its epilogue.
+void g11_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, const float* norm_w, float eps,
+                int M, float* y_f32, uint16_t* act_h, const uint16_t* down_suh, __half* down_hi, float* down_inv,
+                const StqPromptScratch& sc, cudaStream_t st) {
+    __half* hi = reinterpret_cast<__half*>(sc.hi_in);
+    if (g11::prompt_input_fits(gate.K)) {
+        g11::launch_prompt_input({x, norm_w, gate.suh, up.suh, hi, sc.inv_in, eps, (int) gate.K, M, x_bf16}, st);
+    } else {
+        if (norm_w) throw std::invalid_argument("stq_prompt: norm_mlp K exceeds native 8192 input limit");
+        stq_prompt_in_kernel<<<dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) M), dim3(kHad), 0, st>>>(
+            x, x_bf16, gate.suh, up.suh, hi, sc.inv_in, (int) gate.K, M);
+        g11::launch_prompt_normalize(hi, sc.inv_in, (int) gate.K, M, 2, st);
+    }
+    check_cuda("stq_prompt_input_g11");
+    const size_t own = 2u * (size_t) sc.max_rows * (size_t) StqPromptScratch::kStripRows;
+    float* g = sc.mlp_idle_floats > own ? sc.mlp_idle : sc.u_gu;
+    // Equal strips, as few as the room allows and the card's caches still gain from.
+    constexpr int kMostRows = 12288;
+    const int F = (int) gate.rows;
+    const int most = (int) std::min<size_t>(kMostRows, std::max(own, sc.mlp_idle_floats) / (size_t) M / kHad * kHad);
+    const int strips = (F + most - 1) / most, step = (F / kHad + strips - 1) / strips * kHad;
+    for (int f0 = 0; f0 < F; f0 += step) {
+        const int strip = std::min(step, F - f0);
+        g11::launch_prompt_gemm(g11_args(gate, hi, sc.inv_in, g, strip, M, f0, strip), st);
+        g11::PromptGemmArgs u = g11_args(up, hi + (size_t) M * (size_t) up.K, sc.inv_in + (size_t) M * (size_t) (up.K / kHad),
+                                         nullptr, strip, M, f0, strip);
+        u.gate = g;
+        u.glu_f32 = y_f32;
+        u.glu_bf16 = act_h;
+        u.next_suh = down_suh;
+        u.next_hi = down_hi;
+        u.next_inv = down_inv;
+        g11::launch_prompt_gemm(u, st);
+        check_cuda("stq_prompt_swiglu_g11");
+    }
+}
+
+void g11_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
+             const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc, cudaStream_t st) {
+    __half* hi = reinterpret_cast<__half*>(sc.hi_down);
+    g11_swiglu(gate, up, x, x_bf16, norm_w, eps, M, nullptr, nullptr, down.suh, hi, sc.inv_down, sc, st);
+    g11::launch_prompt_normalize(hi, sc.inv_down, (int) down.K, M, 1, st);
+    g11::launch_prompt_gemm(g11_args(down, hi, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    check_cuda("stq_prompt_down_g11");
+}
+#endif
 
 void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
                             const float* norm_w, float eps, int M, float* y_f32, uint16_t* act_h,
@@ -530,7 +599,6 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
                        x, x_bf16, gate.suh, up.suh, hi_in, sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_in_gu");
     }
-    normalize_g11(hi_in, sc.inv_in, (int) gate.K, M, 2, st);
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += StqPromptScratch::kStripRows) {
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
@@ -571,9 +639,16 @@ void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int w
 }
 
 void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
-                     const StqPromptScratch& sc, void* stream) {
+                     const StqPromptScratch& sc, void* stream, int row0, int strip_rows) {
     if (M <= 0) return;
     validate_prompt_mat(m, M, sc);
+    if (strip_rows <= 0) {
+        if (m.rows > (int64_t) INT_MAX) throw std::invalid_argument("stq_prompt_gemm: rows exceeds int range");
+        row0 = 0, strip_rows = (int) m.rows;
+    }
+    if (row0 < 0 || strip_rows <= 0 || row0 % kHad || strip_rows % kHad ||
+        (int64_t) row0 + (int64_t) strip_rows > m.rows)
+        throw std::invalid_argument("stq_prompt_gemm: row slice not in multiples of 128 or outside the matrix");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = stq_prompt_mode();
     if (mode == StqPromptMode::Mxfp8All && !stq_prompt_use_g11()) {
@@ -582,18 +657,43 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     }
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
+#if defined(BASALT_BACKEND_HIP)
+    if (stq_prompt_use_g11()) {
+        g11_gemm(m, x, x_bf16, nullptr, 0.f, y, ld_y, M, row0, strip_rows, sc, st);
+        return;
+    }
+#endif
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
     float* inv = use_wide ? sc.inv_down : sc.inv_in;
     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, inv, (int) m.K, M);
     check_cuda("stq_prompt_in");
-    normalize_g11(hi, inv, (int) m.K, M, 1, st);
-    const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
+    const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y + row0, ld_y, M, row0, strip_rows);
     if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
     else launch_prompt_gemm_t<false>(args, st);
-    bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) M), dim3(kHad), 0, st, y,
-                   m.svh, ld_y);
+    bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (strip_rows / kHad), (unsigned) M), dim3(kHad), 0, st,
+                   y + row0, m.svh + row0, ld_y);
     check_cuda("stq_prompt_out_inplace");
+}
+
+bool stq_prompt_norm_gemm_here() { return stq_prompt_use_g11(); }
+
+void stq_prompt_norm_gemm(const StqDenseMat& m, const float* x, const float* norm_w, float eps, float* y, int64_t ld_y,
+                          int M, const StqPromptScratch& sc, void* stream, int row0, int strip_rows) {
+    if (M <= 0) return;
+    validate_prompt_mat(m, M, sc);
+    if (strip_rows <= 0) {
+        if (m.rows > (int64_t) INT_MAX) throw std::invalid_argument("stq_prompt_norm_gemm: rows exceeds int range");
+        row0 = 0, strip_rows = (int) m.rows;
+    }
+    if (!stq_prompt_use_g11() || m.K > sc.max_e || m.K > kNormHeld * kNormThreads || row0 < 0 || strip_rows <= 0 ||
+        row0 % kHad || strip_rows % kHad || (int64_t) row0 + (int64_t) strip_rows > m.rows)
+        throw std::invalid_argument("stq_prompt_norm_gemm: no native kernels here, or a shape or row slice they do not take");
+#if defined(BASALT_BACKEND_HIP)
+    g11_gemm(m, x, false, norm_w, eps, y, ld_y, M, row0, strip_rows, sc, static_cast<cudaStream_t>(stream));
+#else
+    (void) x, (void) norm_w, (void) eps, (void) y, (void) ld_y, (void) stream;
+#endif
 }
 
 void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, float* y_f32,
@@ -608,6 +708,12 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
+#if defined(BASALT_BACKEND_HIP)
+    if (stq_prompt_use_g11()) {
+        g11_swiglu(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
+        return;
+    }
+#endif
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
 }
 
@@ -624,9 +730,14 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
+#if defined(BASALT_BACKEND_HIP)
+    if (stq_prompt_use_g11()) {
+        g11_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
+        return;
+    }
+#endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    normalize_g11(hi_down, sc.inv_down, (int) down.K, M, 1, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
@@ -648,9 +759,14 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
+#if defined(BASALT_BACKEND_HIP)
+    if (stq_prompt_use_g11()) {
+        g11_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+        return;
+    }
+#endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    normalize_g11(hi_down, sc.inv_down, (int) down.K, M, 1, st);
     launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);

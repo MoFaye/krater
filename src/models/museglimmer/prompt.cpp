@@ -80,6 +80,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
             stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            stq_.mlp_idle = tmp_, stq_.mlp_idle_floats = idle_ / sizeof(float);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -289,8 +290,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     bk::PdlScope pdl(m.pack().has_stq, true);
+    // the native STQ kernels: the attention input's norm is in the product, and the attention takes the FP16 path's
+    const bool stq_g11 = !mx_ && prompt_g11_here() && m.pack().has_stq && !m.cut().split();
+    const auto norm_in_product = [&](int l) { return stq_g11 && m.layer(l).stq_qgkv.blob && stq_prompt_norm_gemm_here(); };
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
+        if (norm_in_product(l)) return;
         if (mx_) prompt_g11_f16(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, f_attn_[(size_t) l], reinterpret_cast<uint16_t*>(tmp_), st);
         else if (m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
@@ -306,16 +311,19 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        const bool stq_g11 = !mx_ && prompt_g11_here() && m.pack().has_stq && !m.cut().split();
         // the prompt path's last layer gives nothing but its keys and values: no logits, no tap after it
         const bool last = (mx_ || stq_g11) && l + 1 == g.n_layers && kTapLayers[kTaps - 1] < l;
         if (mx_) prompt_g11_rows(w.qgkv.w, w.qgkv.scale, QG, last ? 2 * qd : 0, last ? 2 * kd : QG, E, reinterpret_cast<const uint16_t*>(tmp_),
                                  f_attn_[(size_t) l], rows, qg_, QG, st, m.striped());
-        else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        else if (w.stq_qgkv.blob) {
+            const int r0 = last ? (int) (2 * qd) : 0, n = last ? (int) (2 * kd) : (int) QG;
+            if (norm_in_product(l)) stq_prompt_norm_gemm(dense_of(w.stq_qgkv), x_, w.attn_norm, g.rms_eps, qg_, QG, rows, stq_, st, r0, n);
+            else stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st, r0, n);
+        }
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         stage_time("L qgkv", st);
         Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q = last ? nullptr : qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
@@ -355,6 +363,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
+            stage_time("L mlp", st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
             stage_time("L norms", st);
@@ -367,7 +376,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (m.layer(l + 1).stq_qgkv.blob != nullptr);
+        const bool next_stq = (l + 1 < g.n_layers) && (m.layer(l + 1).stq_qgkv.blob != nullptr) && !norm_in_product(l + 1);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);

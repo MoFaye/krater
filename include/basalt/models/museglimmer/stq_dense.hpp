@@ -41,6 +41,8 @@ struct StqPromptScratch {
     int64_t max_f = 0;
     size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
+    float* mlp_idle = nullptr;     ///< memory idle during an MLP call until `down` writes (may hold its output), or null
+    size_t mlp_idle_floats = 0;    ///< the native gfx1100 path keeps wider gate strips there than u_gu holds
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
@@ -96,8 +98,16 @@ void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int w
 
 /// y[t * ld_y + r] = (W * x[t])_r for M in 1..kChunk. Row-invariant across M, chunk splits, and GPU splits.
 /// `x` is [M][m.K] in FP32 (`x_bf16` false) or BF16 (`x_bf16` true).
+/// With strip_rows > 0 only the outputs row0 .. row0 + strip_rows - 1 (multiples of 128) are needed; where the active mode
+/// has no slices all are written.
 void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
-                     const StqPromptScratch& sc, void* stream);
+                     const StqPromptScratch& sc, void* stream, int row0 = 0, int strip_rows = 0);
+
+/// Whether stq_prompt_norm_gemm runs here (the native gfx1100 kernels).
+bool stq_prompt_norm_gemm_here();
+/// stq_rms_norm_f32 and stq_prompt_gemm in one, without the normed rows in memory.
+void stq_prompt_norm_gemm(const StqDenseMat& m, const float* x, const float* norm_w, float eps, float* y, int64_t ld_y,
+                          int M, const StqPromptScratch& sc, void* stream, int row0 = 0, int strip_rows = 0);
 
 /// Fused gate + up + SwiGLU for M in 1..kChunk, writing FP32 [M][rows] into `y_f32` and/or BF16 [M][rows] into `act_h`.
 void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, float* y_f32,

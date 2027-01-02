@@ -100,8 +100,9 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
-    const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     const LayerShape& sh = p.sh;
+    const int base_item = p.q ? 0 : sh.n_head;
+    const int item = base_item + blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
     const SegKv& c = seg_kv(p.kv, r);
@@ -277,7 +278,7 @@ void check_shape(const LayerShape& sh) {
 void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
-    const int items = p.sh.n_head + 2 * p.sh.n_kv;
+    const int items = (p.q ? p.sh.n_head : 0) + 2 * p.sh.n_kv;
     bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
 }
