@@ -25,6 +25,7 @@
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 // Append --fp16 for the two gfx1100 head counts.
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -69,7 +70,7 @@ uint64_t fnv1a(const void* p, size_t bytes) {
     return h;
 }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {
+int run(int fmt, int64_t ctx, int64_t nq, int reps, const k::QsaShapes& s = k::qsa_real_shapes()) {
     // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
     if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
@@ -82,7 +83,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
             return 0;
         }
     }
-    const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -470,8 +470,8 @@ int main(int argc, char** argv) {
             auto s = k::qsa_real_shapes();
             s.n_head = shape == q4::kFlashShape ? q4::kFlash.heads : q4::kA3b.heads;
             std::printf("FP16 with %lld heads\n", (long long) s.n_head);
-            fails += run(0, 17, 17, reps, false, s);   // every tail length, including one full tile
-            fails += run(0, ctx, nq, reps, false, s);
+            fails += run(0, 17, 17, reps, s);   // every tail length, including one full tile
+            fails += run(0, ctx, nq, reps, s);
         }
         return fails;
 #else
