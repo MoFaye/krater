@@ -160,8 +160,17 @@ __device__ __forceinline__ void store_epilogue(
     else reinterpret_cast<uint16_t*>(dst)[idx] = basalt::kernels::bf16_from_f32(v);
 }
 
+// The LDS's own waits and the barrier, not the loads from memory still on their way.
+__device__ __forceinline__ void lds_barrier_gfx11() {
+#if defined(BASALT_HIP_GFX11)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // Native gfx1201 Wave32 INT8 WMMA v2 GEMM: BM=64, BN=64, BK=64, 4 warps (2x2), each warp computes 32x32.
-template <bool Planes>
+template <bool Planes, int Ahead = 1>
 __global__ __launch_bounds__(128) void i8_gemm_wmma_64x64_kernel(
     const void* __restrict__ w_raw, const float* __restrict__ w_scales, int64_t w_rows, int64_t w_cols,
     const int8_t* __restrict__ a, const float* __restrict__ a_scales, int64_t tokens,
@@ -381,15 +390,7 @@ __global__ __launch_bounds__(128) void i8_gemm_wmma_64x64_kernel(
     };
 
     const int l_row = lane & 15;
-    for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
-        load_i8_tile_64(sa, a, m0, tokens, k0, w_cols, tid);
-        if constexpr (!Planes) {
-            load_i8_tile_64(sw, static_cast<const int8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
-        } else {
-            load_planes_tile_64(sw, static_cast<const uint8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
-        }
-        __syncthreads();
-
+    const auto multiply = [&]() {
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
             const v4i32 a0 = *reinterpret_cast<const v4i32*>(&sa[wm * 32 + 0  + l_row][ks]);
@@ -402,7 +403,54 @@ __global__ __launch_bounds__(128) void i8_gemm_wmma_64x64_kernel(
             acc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, acc[1][0], false);
             acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, acc[1][1], false);
         }
-        __syncthreads();
+    };
+    if constexpr (Ahead > 1 && !Planes) {
+        // Few groups on the card, each at the memory's latency once a K step: keep the next Ahead steps' bytes in
+        // flight in a register ring while multiplying. w_cols is a multiple of 64 * Ahead (checked at launch).
+        const int lr = tid >> 1, lc = (tid & 1) * 32;
+        const int64_t ta = m0 + lr, rw = n0 + lr;
+        const bool in_a = ta < tokens, in_w = rw < w_rows;
+        const auto* pa = reinterpret_cast<const v4i32*>(a + ta * w_cols + lc);
+        const auto* pw = reinterpret_cast<const v4i32*>(static_cast<const int8_t*>(w_raw) + rw * w_cols + lc);
+        v4i32 ra[Ahead][2], rb[Ahead][2];
+        const auto fetch = [&](int q, int64_t k0) {
+            const v4i32 zero = {0, 0, 0, 0};
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                ra[q][h] = in_a ? pa[k0 / 16 + h] : zero;
+                rb[q][h] = in_w ? pw[k0 / 16 + h] : zero;
+            }
+        };
+#pragma unroll
+        for (int q = 0; q < Ahead; ++q) fetch(q, q * 64);
+#pragma unroll 1
+        for (int64_t kb = 0; kb < w_cols; kb += 64 * Ahead)
+#pragma unroll
+            for (int q = 0; q < Ahead; ++q) {
+                const int64_t next = kb + (q + Ahead) * 64;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    *reinterpret_cast<v4i32*>(&sa[lr][lc + 16 * h]) = ra[q][h];
+                    *reinterpret_cast<v4i32*>(&sw[lr][lc + 16 * h]) = rb[q][h];
+                }
+                lds_barrier_gfx11();
+                if (next < w_cols) fetch(q, next);
+                multiply();
+                lds_barrier_gfx11();
+            }
+    } else {
+        for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
+            load_i8_tile_64(sa, a, m0, tokens, k0, w_cols, tid);
+            if constexpr (!Planes) {
+                load_i8_tile_64(sw, static_cast<const int8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
+            } else {
+                load_planes_tile_64(sw, static_cast<const uint8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
+            }
+            __syncthreads();
+
+            multiply();
+            __syncthreads();
+        }
     }
 
     const int d_col = lane & 15;
@@ -459,10 +507,6 @@ __device__ __forceinline__ void prefetch_i8_tile_128(
 #if defined(BASALT_HIP_GFX11)
 __device__ __forceinline__ int swz16_gfx11(int row, int col16) {
     return (col16 ^ ((row >> 1) & 3)) << 4;
-}
-
-__device__ __forceinline__ void lds_barrier_gfx11() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
 __device__ __forceinline__ void prefetch_i8_tile_128_fast(
@@ -1440,6 +1484,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 dim3 grid((unsigned)((seg[i].rows + 63) / 64), (unsigned)((tokens + 63) / 64));
                 if (seg[i].planes)
                     i8_gemm_wmma_64x64_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(
+                        seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
+                else if (tier == 1 && w_cols % 256 == 0)
+                    i8_gemm_wmma_64x64_kernel<false, 4><<<grid, 128, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
                 else
                     i8_gemm_wmma_64x64_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(
