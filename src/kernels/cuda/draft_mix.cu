@@ -13,7 +13,6 @@ namespace {
 
 constexpr int kT = 512, kPer = kIn / kT;   // a lane holds columns lane + j * 512, as norm_pack's
 constexpr int kBlocks = 8;                 // a row's blocks
-constexpr int kChunk = 32;                 // the projection's rows a lane holds at once (64 spill)
 
 // [wave][row][lane] of the lane's four FP16 values: a wave's rows 256 bytes apart, within an address' offset
 __global__ void __launch_bounds__(256) weights_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ scales,
@@ -28,6 +27,7 @@ __global__ void __launch_bounds__(256) weights_kernel(const uint8_t* __restrict_
 }
 
 #if defined(BASALT_HIP_GFX11)
+constexpr int kChunk = 32;   // the projection's rows a lane holds at once (64 spill)
 using v2h = _Float16 __attribute__((ext_vector_type(2)));
 using v2u = unsigned __attribute__((ext_vector_type(2)));
 using gv2u = __attribute__((address_space(1))) v2u;
