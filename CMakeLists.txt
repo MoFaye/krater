@@ -3572,6 +3572,10 @@ if(BUILD_TESTING)
     set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     basalt_gpu_test(NAME qsa_prompt_nvfp4_union_parity COMMAND qsa_prompt_attn_parity 32768 2049 1 3 --require-union)
     set_tests_properties(qsa_prompt_nvfp4_union_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # Exercise the per-query split-D fallback even on short, highly overlapping selections.
+    basalt_gpu_test(NAME qsa_prompt_nvfp4_split_parity COMMAND qsa_prompt_attn_parity 8192 65 1 3 --require-union)
+    set_tests_properties(qsa_prompt_nvfp4_split_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+                         ENVIRONMENT "BASALT_QSA_UNION_CAP=1")
 
     add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})

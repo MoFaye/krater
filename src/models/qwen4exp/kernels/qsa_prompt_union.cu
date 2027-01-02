@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <cstdlib>
 
 namespace basalt::kernels {
@@ -1977,11 +1978,18 @@ struct SplitSmemC<false> {
     };
 };
 
-template <bool Q8>
+// NVFP4 decodes directly from registers. Storing only the query behind the
+// decoded tile reduces LDS from 48.5 to 36 KiB on the split-D path.
+struct SplitSmemNV4 {
+    alignas(16) uint16_t dec[64 * 256];
+    alignas(16) uint16_t queries[UHEADS * 256];
+};
+
+template <bool Q8, bool NV4 = false>
 struct SplitSmem {
     static constexpr int N = 64;
     union {
-        SplitSmemC<Q8> c;
+        std::conditional_t<NV4, SplitSmemNV4, SplitSmemC<Q8>> c;
         alignas(16) uint16_t queries[UHEADS * 256];
         struct {
             alignas(16) float out[4 * UHEADS * 256];
@@ -1993,21 +2001,168 @@ struct SplitSmem {
 // go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
 static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
 
-template <bool Q8, bool GATE, bool BF, bool NV4 = false>
-__global__ void __launch_bounds__(256, 2)
-    split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
-                   const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
-                   int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
-                   uint16_t* __restrict__ o16, RowQ rq) {
-    using S = SplitSmem<Q8>;
-    constexpr int N = S::N;
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    S& s = *reinterpret_cast<S*>(smem_raw);
-    const int qi = blockIdx.x, head = blockIdx.z;
-    if (tiles[qi / UQ].count != UFALLBACK) return;
-    const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
-    if (end <= 0) return;
-    const int32_t* my = ids + (size_t) qi * cap;
+#if defined(__gfx1100__)
+// The NVFP4 union's fallback on gfx1100. Each pair of waves handles 16 keys,
+// one wave per 128 dimensions. Keep the matrix fragments in WMMA order and
+// match the additions and softmax reduction tree of split_d_kernel.
+__device__ __forceinline__ void nv4_split_walk(
+        const float* q, QsaAttnPools p, const int32_t* ids, int end, int head, int n_kv_heads, int page_size,
+        SplitSmem<true, true>& s) {
+    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    const int t = threadIdx.x, lane = t & 31, seq = t >> 6, slice = (t >> 5) & 1;
+    const int col = lane & 15, h = col & 7, parity = lane >> 4, first_key = seq * 16;
+
+    // The eight waves each publish one head of the query.
+    auto* queries = s.c.queries;
+    const int qr = t >> 5, qd = lane * 8;
+    const float4* src = reinterpret_cast<const float4*>(q + qr * 256 + qd);
+    const float4 x = src[0], y = src[1];
+    *reinterpret_cast<uint4*>(queries + qr * 256 + swz(qr, qd)) =
+        make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+
+    auto frag = [](const uint16_t* base, int row, int d) {
+        const uint4 pair[] = {*reinterpret_cast<const uint4*>(base + row * 256 + swz(row, d)),
+                              *reinterpret_cast<const uint4*>(base + row * 256 + swz(row, d + 8))};
+        Half16 v;
+        __builtin_memcpy(&v, pair, sizeof(v));
+        return v;
+    };
+    // Both halves of the wave carry the same 16 row indices. Missing keys decode to zero.
+    auto load_row = [&](int start) {
+        const int key = start + first_key + col;
+        if (key >= end) return -1;
+        const int cell = ids[key];
+        if (page_size == 4) return (p.page_table[cell >> 2] * n_kv_heads + head) * 4 + (cell & 3);
+        const int page = p.page_table[cell / page_size];
+        return (page * n_kv_heads + head) * page_size + (cell % page_size);
+    };
+    auto fetch = [&](const uint8_t* pool, int half, int rows, Nv4Packed* block) {
+        const int c = lane & 7, b = half * 4 + (c >> 1), o = (c & 1) * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = j * 4 + (lane >> 3);
+            block[j] = nv4_load(pool, __shfl_sync(0xffffffffu, rows, k), b, o);
+        }
+    };
+    auto expand = [&](const Nv4Packed* block, int half) {
+        const int c = lane & 7, b = half * 4 + (c >> 1), o = (c & 1) * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = first_key + j * 4 + (lane >> 3);
+            nv4_expand16(block[j], b, o, s.c.dec + row * 256, row);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+
+    constexpr float scale = 1.4426950408889634f / 16.0f;
+    Float8 acc[8] = {};
+    float mx = -INFINITY, norm[4] = {};
+    // Fetch the next stage's page translations while this one is in flight.
+    int rows = load_row(0);
+    Nv4Packed kblock[4];
+    fetch(p.k_q4, slice, rows, kblock);
+    for (int start = 0; start < end; start += 64) {
+        const int next = load_row(start + 64);
+        __syncthreads();   // queries ready on entry, then all waves done reading the previous V
+        Nv4Packed vblock[4];
+        expand(kblock, slice);
+        fetch(p.v_q4, slice ^ 1, rows, vblock);
+        __syncwarp();
+        // Use a fresh accumulator per dot. Contracting the eight steps into
+        // one running WMMA accumulator would change the logits.
+        Float8 logits = {};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int d = (slice * 8 + k) * 16;
+            const Half16 keys = frag(s.c.dec, first_key + col, d);
+            logits += __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(keys, frag(queries, h, d), Float8{});
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        __syncwarp();
+        // Only eight of the duplicated columns publish. The two waves
+        // exchange partial logits through their own expired key halves.
+        uint16_t* slot = s.c.dec + (first_key + parity) * 256 + h * 16;
+        if (col < 8) __builtin_memcpy(slot + slice * 128, &logits, sizeof(logits));
+        __syncthreads();
+        Float8 other;
+        __builtin_memcpy(&other, slot + (slice ^ 1) * 128, sizeof(other));
+        logits += other;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (start + first_key + i * 2 + parity >= end) logits[i] = -INFINITY;
+
+        // The only remaining reader of the partner's half is this wave.
+        __syncwarp();
+        expand(vblock, slice ^ 1);
+        rows = next;
+        fetch(p.k_q4, slice, rows, kblock);
+        __syncthreads();
+
+        float m = mx;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, logits[i]);
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+        const float scaled = m == -INFINITY ? 0.0f : m * scale;
+        const float alpha = ex2(__fmaf_rn(mx, scale, -scaled));
+        mx = m;
+        float pr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) pr[i] = ex2(__fmaf_rn(logits[i], scale, -scaled));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) norm[i] = __fmaf_rn(norm[i], alpha, pr[i] + pr[i + 4]);
+        // Interleave even and odd keys to give both half-waves all 16 probabilities.
+        unsigned prob[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned a = pack_h2(pr[2 * i], pr[2 * i + 1]);
+            const unsigned b = __shfl_xor_sync(0xffffffffu, a, 16);
+            const unsigned even = parity ? b : a, odd = parity ? a : b;
+            prob[2 * i] = (even & 0xffffu) | (odd << 16);
+            prob[2 * i + 1] = (even >> 16) | (odd & 0xffff0000u);
+        }
+        Half16 ph;
+        __builtin_memcpy(&ph, prob, sizeof(ph));
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int d = (slice * 8 + n) * 16 + col;
+            uint16_t v[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int r = first_key + i;
+                v[i] = s.c.dec[r * 256 + swz(r, d)];
+            }
+            Half16 vh;
+            __builtin_memcpy(&vh, v, sizeof(vh));
+            const Float8 term = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vh, ph, Float8{});
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[n][i] = __fmul_rn(acc[n][i], alpha) + term[i];
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+    __syncthreads();
+    // Match the original eight-way XOR reduction, starting with the even/odd pair.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) norm[i] += __shfl_xor_sync(0xffffffffu, norm[i], 16);
+    if (slice == 0 && lane < 8) {
+        s.fin.mxs[seq * UHEADS + h] = mx * scale;
+        s.fin.sums[seq * UHEADS + h] = (norm[0] + norm[1]) + (norm[2] + norm[3]);
+    }
+    // The 16 WMMA columns repeat the eight heads, so only half the lanes write.
+    if (col < 8) {
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                s.fin.out[(seq * UHEADS + h) * 256 + (slice * 8 + n) * 16 + i * 2 + parity] = acc[n][i];
+    }
+}
+#endif
+
+template <bool Q8, bool BF, bool NV4>
+__device__ __forceinline__ void split_d_walk(const void* q, QsaAttnPools p, const int32_t* my, int end, int qi,
+                                             int head, int n_kv_heads, int page_size, SplitSmem<Q8, NV4>& s) {
+    constexpr int N = SplitSmem<Q8, NV4>::N;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int seq = warp >> 1, slice = warp & 1;
     const int n_head = n_kv_heads * UHEADS;
@@ -2066,7 +2221,7 @@ __global__ void __launch_bounds__(256, 2)
     };
     auto stage = [&](bool key, int rows) {
         if constexpr (NV4) return;
-        if constexpr (Q8) {
+        if constexpr (Q8 && !NV4) {
             const int8_t* codes = key ? p.k_q : p.v_q;
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
             // each D warp stages its own half's codes and scales: the half it decodes for K
@@ -2114,7 +2269,7 @@ __global__ void __launch_bounds__(256, 2)
             return;
         }
 #endif
-        if constexpr (Q8) {
+        if constexpr (Q8 && !NV4) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
@@ -2282,6 +2437,34 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             s.fin.out[(seq * UHEADS + lid * 2 + j % 2) * 256 + (slice * 8 + n) * 16 + gid + (j / 2) * 8] = acc[n][j];
+}
+
+template <bool Q8, bool GATE, bool BF, bool NV4 = false>
+__global__ void __launch_bounds__(256, 2)
+    split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                   const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
+                   int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
+                   uint16_t* __restrict__ o16, RowQ rq) {
+    using S = SplitSmem<Q8, NV4>;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    S& s = *reinterpret_cast<S*>(smem_raw);
+    const int qi = blockIdx.x, head = blockIdx.z;
+    if (tiles[qi / UQ].count != UFALLBACK) return;
+    const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    if (end <= 0) return;
+    const int32_t* my = ids + (size_t) qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int n_head = n_kv_heads * UHEADS;
+#if defined(__gfx1100__)
+    if constexpr (NV4) {
+        static_assert(Q8 && !BF && !GATE);
+        nv4_split_walk(static_cast<const float*>(q) + ((size_t) qi * n_head + head * UHEADS) * 256,
+                       p, my, end, head, n_kv_heads, page_size, s);
+    } else
+#endif
+    {
+        split_d_walk<Q8, BF, NV4>(q, p, my, end, qi, head, n_kv_heads, page_size, s);
+    }
     __syncthreads();
     float pmax = 0.0f;   // this thread's largest |stored value| (as FP16)
     {
@@ -2356,7 +2539,7 @@ bool split_d_ready() {
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF, NV4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
+                                 (int) sizeof(SplitSmem<Q8, NV4>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -2432,7 +2615,7 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
     core::pp::mark("qa_attn", st);
     if (!split_d_ready<Q8, GATE, BF, NV4>()) return false;
-    const int bytes = (int) sizeof(SplitSmem<Q8>);
+    const int bytes = (int) sizeof(SplitSmem<Q8, NV4>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
     split_d_kernel<Q8, GATE, BF, NV4><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
