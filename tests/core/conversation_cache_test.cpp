@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <vector>
 #include <thread>
 #include <atomic>
@@ -1270,6 +1271,45 @@ int run_conversation_cache_test() {
         cache.clear();
         check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
               "clearing the tier hands back what both locked images hold");
+    }
+    {   // the ids a prompt is respelled against: conversations without pictures, and checkpoints before the first picture
+        using Ids = std::vector<int32_t>;
+        const auto checkpoint = [](Ids ids, std::vector<ConversationImageKey> imgs = {}) {
+            ConversationCheckpoint c;
+            c.ids = std::move(ids);
+            c.imgs = std::move(imgs);
+            c.state_a.resize(64, 7);
+            return c;
+        };
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation text = image({1, 2, 3, 4});
+        text.checkpoints.push_back(checkpoint({1, 2}));
+        text.checkpoints.push_back(checkpoint({1, 2, 3, 4}));   // at the live end: the live ids already say it
+        SavedConversation pictured = image({5, 6, 7, 8, 9});     // a picture came after its first checkpoint
+        pictured.live.imgs = {ConversationImageKey{2, 77}};
+        pictured.checkpoints.push_back(checkpoint({5, 6}));
+        pictured.checkpoints.push_back(checkpoint({5, 6, 7, 8}, pictured.live.imgs));
+        SavedConversation other = image({10, 11, 12}, false);    // the other control-vector state
+        other.checkpoints.push_back(checkpoint({10, 11}));
+        check(cache.put(std::move(text)) && cache.put(std::move(pictured)) && cache.put(std::move(other)),
+              "park a text, a pictured and another control-vector conversation");
+        const auto live = [&](bool cvec) {
+            std::vector<Ids> v;
+            cache.each_live_ids(cvec, [&](const Ids& ids) { v.push_back(ids); });
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        const auto cut = [&](bool cvec) {
+            std::vector<Ids> v;
+            cache.each_checkpoint_ids(cvec, [&](std::span<const int32_t> ids) { v.emplace_back(ids.begin(), ids.end()); });
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        check(live(true) == std::vector<Ids>{{1, 2, 3, 4}}, "live ids: only the conversation without pictures");
+        check(cut(true) == std::vector<Ids>{{1, 2}, {5, 6}},
+              "checkpoint ids: also the text checkpoint of a conversation that got a picture later, not the one past it");
+        check(live(false) == std::vector<Ids>{{10, 11, 12}} && cut(false) == std::vector<Ids>{{10, 11}},
+              "the other control-vector state has its own");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
