@@ -1,5 +1,4 @@
 // src/kernels/cuda/draft_mix.cu - gfx11: see draft_mix.hpp.
-// Ported from Krater (https://github.com/syntstar/krater).
 #include "basalt/kernels/draft_mix.hpp"
 #include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/gpu/runtime.hpp"

@@ -2,7 +2,6 @@
 // q8_mma.cu.  The weights keep the Q8 planes' form but share one scale a row (dq_row_scales, done once in place, so every
 // other kernel still reads them); the activations become int8 with a scale per 32 (dq_quant_kernel).  A block takes 16 rows, each
 // of its eight waves an eighth of every 1024 columns; weights go straight from global memory to the instruction's registers.
-// Ported from Krater (https://github.com/syntstar/krater).
 constexpr int kDqRows = 16;
 
 __global__ void __launch_bounds__(256) dq_row_scale_kernel(int8_t* codes, uint16_t* scales, int k) {   // a block a row
