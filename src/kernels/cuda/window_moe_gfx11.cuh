@@ -6,7 +6,6 @@
 // The arithmetic of every value is that of native_i8row_gemv_kernel, hip_i8row_swiglu_down_scale_kernel,
 // native_gu_multi_kernel, swiglu_q8_1_entries_kernel and native_down_sub8_kernel.
 // Included by iq_kernels.cu.
-// Ported from Krater (https://github.com/syntstar/krater).
 #if defined(BASALT_BACKEND_HIP)
 namespace {
 constexpr int kWmMaxGroups = 96, kWmMaxFf32 = 16;
