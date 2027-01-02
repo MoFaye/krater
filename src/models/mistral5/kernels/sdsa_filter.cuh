@@ -587,6 +587,7 @@ __global__ void __launch_bounds__(kTopThreads)
     __shared__ TopRadixShared sm;
     __shared__ uint32_t s_first[kSplits];
     __shared__ uint32_t s_total;
+    __shared__ uint32_t s_ov;
     const int r = (int) blockIdx.x;
     const int tid = (int) threadIdx.x, lane = tid & 31;
     if ((int64_t) pos[r] + 1 <= top_k) return;
@@ -598,11 +599,12 @@ __global__ void __launch_bounds__(kTopThreads)
             sum += split_count[(size_t) r * kSplits + sp];
         }
         s_total = sum;
+        s_ov = atomicAdd(overflow, 0u);
     }
     filt_lds_barrier();
     const uint32_t total_n = s_total;
-    if (*overflow != 0u || total_n < (uint32_t) top_k) {
-        if (tid == 0) atomicExch(overflow, 1u);
+    if (s_ov != 0u || total_n < (uint32_t) top_k) {
+        if (tid == 0 && s_ov == 0u) atomicExch(overflow, 1u);
         return;
     }
     const uint2* const lists = cand + (size_t) r * kSplits * per_split;
