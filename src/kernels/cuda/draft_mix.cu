@@ -6,6 +6,8 @@
 #include "basalt/log.hpp"
 #include <cstdlib>
 
+#include <cuda_fp16.h>
+
 namespace basalt::kernels::draft_mix {
 namespace {
 
