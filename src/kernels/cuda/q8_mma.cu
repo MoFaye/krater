@@ -7,6 +7,7 @@
 #include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/gpu/runtime.hpp"
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
@@ -365,7 +366,29 @@ void launch_wmma(const Args& a) {
     const dim3 grid(total_tiles, (a.t + BN_TILE - 1) / BN_TILE, 1);
     q8_wmma_gfx12_kernel<BN_TILE><<<grid, 128, 0, a.s>>>(a.x, pack_segs(a), a.k, a.t);
 }
+#include "q8_draft_gfx11.cuh"
 }  // namespace
+bool dq_takes(int64_t K, int64_t rows) {
+    return gpu::has_gfx11_wmma() && (K == 2048 || K == 6144) && rows % kDqRows == 0;
+}
+void dq_row_scales(void* planes, int64_t rows, int64_t K, void* stream) {
+    dq_row_scale_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>((int8_t*) planes, (uint16_t*) ((uint8_t*) planes + rows * K), (int) K);
+}
+void dq_quant(const uint16_t* x, int64_t K, int T, void* q, void* stream) {
+    const int n = (int) (K * T);
+    dq_quant_kernel<<<(unsigned) (n / 256), 256, 0, (cudaStream_t) stream>>>(x, (int8_t*) q, n);
+}
+void dq_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream) {
+    Segs p{};
+    p.n = n;
+    for (int i = 0; i < n; ++i) p.s[i] = segs[i];
+    const auto* x = (const int8_t*) q;
+    const auto s = (cudaStream_t) stream;
+    if (T <= 1) launch_dq<1>(x, p, (int) K, T, s);
+    else if (T <= 2) launch_dq<2>(x, p, (int) K, T, s);
+    else if (T <= 4) launch_dq<4>(x, p, (int) K, T, s);
+    else launch_dq<8>(x, p, (int) K, T, s);
+}
 bool takes(Table, int64_t K, int T) {
     return K % 256 == 0 && K <= (1 << 20) && T >= 1;
 }
@@ -1029,6 +1052,11 @@ void swiglu(const Args& a) {
 }
 
 }  // namespace
+
+bool dq_takes(int64_t, int64_t) { return false; }
+void dq_row_scales(void*, int64_t, int64_t, void*) {}
+void dq_quant(const uint16_t*, int64_t, int, void*, void*) {}
+void dq_run(const Seg*, int, int64_t, const void*, int, void*) {}
 
 bool takes(Table t, int64_t K, int T) {
     if (K % 256 != 0 || K > (1 << 20) || T < 1) return false;

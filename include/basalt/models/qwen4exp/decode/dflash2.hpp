@@ -181,16 +181,21 @@ private:
         const uint8_t* w = nullptr;
         const float* scale = nullptr;
         kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
+        bool row_scaled = false;   // Q8 planes with one scale a row, as q8mma::dq_run reads them
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
+        const void *mix_a = nullptr, *mix_f = nullptr;   // conv_a and conv_f as draft_mix reads them (null: not in use)
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
+    /// The solo draft's act_ rows through n row-scaled matrices, or through gemm.
+    void draft_gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, cudaStream_t s,
+                    kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
@@ -241,6 +246,8 @@ private:
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
+    float *x2_ = nullptr, *dyn2_ = nullptr;   // draft_mix: the residual rows and kernels it writes next to those it reads
+    void* dq_ = nullptr;   // the draft's activations in int8, for q8mma::dq_run
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
