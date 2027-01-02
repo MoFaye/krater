@@ -418,6 +418,21 @@ int main() {
         expect(image_lend_keep(one, 200 * M, one) == one && image_lend_keep(one, 900 * M, one) == one, "lend: one slot");
         expect(image_lend_keep(two, 500 * M, two) == two, "lend: two slots, below the keep");
     }
+    {   // non-VMM full staging: staging covers the entire largest spilled layer (all E experts + guard)
+        SpillPlan fs;
+        expect(plan_spill(L, E, stride, gran, rank, need, -1, fs, err, {}, {}, true), "full_staging: plan succeeds");
+        expect(fs.any() && fs.full >= fs.device + need, "full_staging: freed bytes cover the need");
+        uint64_t want_staging = 0;
+        for (int l = 0; l < L; ++l) {
+            if (fs.n_spill[(size_t) l] > 0) {
+                const uint64_t full_l = ((uint64_t) E * stride[(size_t) l] + kSlotGuard + gran - 1) / gran * gran;
+                want_staging = std::max(want_staging, full_l);
+            }
+        }
+        expect(fs.staging == want_staging && fs.staging > p.staging,
+               "full_staging: staging holds the full largest spilled layer plus guard");
+        expect(fs.spilled >= p.spilled, "full_staging: spills at least as many experts as VMM tail staging");
+    }
     if (failures) return 1;
     std::printf("spill plan: ok\n");
     return 0;

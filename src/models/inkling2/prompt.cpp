@@ -984,11 +984,13 @@ private:
                     } else if (!(want = routed(pairs))) return false;
                 }
                 if (!m_.stage(l, want, strm(), stage_verdict(arena, peer), !beside_) ||
-                    !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
+                    !ok(cudaMemsetAsync(m_.prompt_experts(l) + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
         }
-        if (!local_experts(w, g_.n_expert, rows)) return false;
+        LayerWeights sw = w;
+        if (w.slot_map) sw.experts = m_.prompt_experts(l);
+        if (!local_experts(sw, g_.n_expert, rows)) return false;
         if (on_peer > 0) peer_join(on_peer);
         return true;
     }
@@ -1101,7 +1103,7 @@ private:
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
         return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, stage_verdict(m_.layer_arena(l), m_.peer_runs(l)), !beside_) &&
-               ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
+               ok(cudaMemsetAsync(m_.prompt_experts(l) + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));
     }
     // Before a spilled visit's first product over the staging: on the copy stream's chunk, it waits for the copies, so the

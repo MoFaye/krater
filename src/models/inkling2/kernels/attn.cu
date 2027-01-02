@@ -243,6 +243,7 @@ struct Smem {
 using attn_mma::ldsm_x2;
 using attn_mma::ldsm_x4;
 using attn_mma::mma16816;
+using attn_mma::mma161616;
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
 #if defined(__HIPCC__)
     basalt::gpu::ldmatrix_x2_trans(r0, r1, p);
@@ -919,7 +920,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     unsigned a0, a1, a2, a3;
                     ldsm_x4(a0, a1, a2, a3, &sp[t * 16 + (lane & 15)].p[kk + (lane >> 4) * 8]);
 #pragma unroll
-                    for (int n = 0; n < NT; ++n) mma16816(acc[t][n], a0, a1, a2, a3, b0[n], b1[n]);
+                    for (int n = 0; n + 1 < NT; n += 2) mma161616(acc[t][n], acc[t][n + 1], a0, a1, a2, a3, b0[n], b1[n], b0[n + 1], b1[n + 1]);
+                    if constexpr (NT & 1) mma16816(acc[t][NT - 1], a0, a1, a2, a3, b0[NT - 1], b1[NT - 1]);
                 }
             }
 #endif
@@ -1097,7 +1099,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     unsigned a0, a1, a2, a3;
                     ldsm_x4(a0, a1, a2, a3, &sp[t * 16 + (lane & 15)].p[kk0 + kk + (lane >> 4) * 8]);
 #pragma unroll
-                    for (int n = 0; n < NT; ++n) mma16816(acc[t][n], a0, a1, a2, a3, b0[n], b1[n]);
+                    for (int n = 0; n + 1 < NT; n += 2) mma161616(acc[t][n], acc[t][n + 1], a0, a1, a2, a3, b0[n], b1[n], b0[n + 1], b1[n + 1]);
+                    if constexpr (NT & 1) mma16816(acc[t][NT - 1], a0, a1, a2, a3, b0[NT - 1], b1[NT - 1]);
                 }
             }
 #endif
@@ -1512,10 +1515,16 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
         for (int d = 0; d < kHeadDim; d += 16) {
             const auto& q = q_frag[d / 16];
 #pragma unroll
-            for (int n = 0; n < n_fragments; ++n) {
+            for (int n = 0; n + 1 < n_fragments; n += 2) {
+                unsigned b0_0, b1_0, b0_1, b1_1;
+                ldsm_x2(b0_0, b1_0, &sm.k[score_n + 8 * n + (lane & 7)][d + ((lane >> 3) & 1) * 8]);
+                ldsm_x2(b0_1, b1_1, &sm.k[score_n + 8 * (n + 1) + (lane & 7)][d + ((lane >> 3) & 1) * 8]);
+                mma161616(scores[d / scale_group][n], scores[d / scale_group][n + 1], q[0], q[1], q[2], q[3], b0_0, b1_0, b0_1, b1_1);
+            }
+            if constexpr (n_fragments & 1) {
                 unsigned b0, b1;
-                ldsm_x2(b0, b1, &sm.k[score_n + 8 * n + (lane & 7)][d + ((lane >> 3) & 1) * 8]);
-                mma16816(scores[d / scale_group][n], q[0], q[1], q[2], q[3], b0, b1);
+                ldsm_x2(b0, b1, &sm.k[score_n + 8 * (n_fragments - 1) + (lane & 7)][d + ((lane >> 3) & 1) * 8]);
+                mma16816(scores[d / scale_group][n_fragments - 1], q[0], q[1], q[2], q[3], b0, b1);
             }
         }
 #pragma unroll
@@ -1600,8 +1609,7 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
                     const int col = warp * kMmaPanel + n * 8;
                     unsigned b0, b1, b2, b3;
                     ldsm_x4_t(b0, b1, b2, b3, &v.row[j + (lane & 15)][col + (lane >> 4) * 8]);
-                    mma16816(acc[slab][n], a0, a1, a2, a3, b0, b1);
-                    mma16816(acc[slab][n + 1], a0, a1, a2, a3, b2, b3);
+                    mma161616(acc[slab][n], acc[slab][n + 1], a0, a1, a2, a3, b0, b1, b2, b3);
                 }
             }
         }

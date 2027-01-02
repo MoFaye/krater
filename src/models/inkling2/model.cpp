@@ -186,6 +186,7 @@ InklingModel::~InklingModel() {
     if (loan_addr_) cudaFreeHost(loan_addr_);
     release_expert_ranges();
     for (unsigned long long h : staging_) core::vmm::release(h);
+    if (plain_staging_) cudaFree(plain_staging_);
     if (spill_host_) cudaFreeHost(spill_host_);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -494,10 +495,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare = spare_base > vision_modules ? spare_base - vision_modules : 0;   // [vision]
         // the slots: --max-running's count, fewer when the card cannot hold them beside one conversation of the whole context
         int n_sess = std::max(req.sessions, 1);
-        if (!core::vmm::supported())
-            return fail("the KV pool needs virtual memory management, which this card or its runtime does not offer "
-                        "(on ROCm before HIP 7.14, BASALT_DISABLE_VMM=0 uses it despite the faults seen there)");
-        const uint64_t gran = core::vmm::granularity();
+        const bool vmm_kv = core::vmm::supported();
+        const uint64_t gran = vmm_kv ? core::vmm::granularity() : 1;
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
         const auto ring_on = [&](int c) { return req.kv_pool ? session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) : 0; };
@@ -512,7 +511,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
         // or is refused); with --kv-pool off every session holds the whole context
         const auto pool_at = [&](int c, int64_t positions) {
-            return req.kv_pool ? one_on(c, positions, gran) + ring_on(c) : (uint64_t) n_sess * one_on(c, positions, gran);
+            return (vmm_kv && req.kv_pool) ? one_on(c, positions, gran) + ring_on(c)
+                                           : (uint64_t) n_sess * (one_on(c, positions, gran) + ring_on(c));
         };
         const auto pool_on = [&](int c) { return pool_at(c, want); };
         // a position's bytes in card c's pool, granules aside
@@ -586,7 +586,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             std::vector<std::pair<int32_t, int32_t>> rank;
             std::vector<int> visits((size_t) g.n_layers, 0);
             for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-            if (vmm && (short_now() > 0 || keep >= 0) && !req.expert_profile.empty()) {
+            if ((short_now() > 0 || keep >= 0) && !req.expert_profile.empty()) {
                 uint64_t pb = 0;
                 int64_t slots = 0;
                 if (!platform::file_size(req.expert_profile, pb) ||
@@ -602,7 +602,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 if (need == 0) return true;
                 SpillPlan probe;
                 std::string probe_err;
-                return vmm && plan_spill(g.n_layers, g.n_expert, stride, vg, rank, need, keep, probe, probe_err, visits, resident);
+                return plan_spill(g.n_layers, g.n_expert, stride, vg, rank, need, keep, probe, probe_err, visits, resident, !vmm);
             };
             const int asked = n_sess;
             if (asked > 1 && !fits(asked)) {
@@ -621,7 +621,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             n_sess = std::max(n_sess, 1);
             flags_.sessions = n_sess;   // sessions(): the slots made
             elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(n_sess), driver_floor());
-            const bool adaptive = keep < 0 && req.gpus.mode == program::GpuMode::One && req.gpus.cards.size() <= 1 && vmm;
+            const bool adaptive = keep < 0 && req.gpus.mode == program::GpuMode::One && req.gpus.cards.size() <= 1;
             uint64_t short_b = short_now();
             const size_t first_buffer = dev_.size();
             for (int attempt = 0;; ++attempt) {
@@ -631,8 +631,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   (double) (own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) own_on(0) / (double) kMiB,
                                   (double) (kept_on(0) - own_on(0) * (uint64_t) n_sess) / (double) kGiB, (double) pool_on(0) / (double) kGiB);
                 if (short_b > 0 || keep >= 0) {
-                    if (!vmm) return fail("the experts do not fit beside the context and this card has no virtual memory management");
-                    if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
+                    if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident, !vmm)) {
                         // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
                         // and its margin must fit what is left
                         const uint64_t kept = kept_on(0);
@@ -786,6 +785,10 @@ model::Result InklingModel::discard_start_experts(size_t first_buffer) {
         if (!core::vmm::release(staging_.back())) return fail("cannot release prompt staging");
         staging_.pop_back();
     }
+    if (plain_staging_) {
+        if (model::Result r = checked(cudaFree(plain_staging_), "cudaFree"); !r.ok()) return r;
+        plain_staging_ = nullptr;
+    }
     if (spill_host_) {
         if (model::Result r = checked(cudaFreeHost(spill_host_), "cudaFreeHost"); !r.ok()) return r;
         spill_host_ = nullptr;
@@ -812,7 +815,8 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         dev_.push_back(p);
         return static_cast<uint8_t*>(p);
     };
-    const uint64_t gran = spill_.any() ? core::vmm::granularity() : 0;
+    const bool vmm = core::vmm::supported();
+    const uint64_t gran = (spill_.any() && vmm) ? core::vmm::granularity() : 0;
     if (spill_.any()) {
         copy_.assign((size_t) g.n_layers * g.n_expert, nullptr);
         layer_copies_.assign((size_t) g.n_layers, 0);
@@ -830,10 +834,15 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
                         platform::commit_headroom_note());
         std::memset(spill_host_, 0, host);
-        for (uint64_t at = 0; at < spill_.staging; at += gran) {
-            const unsigned long long h = core::vmm::create(gran);
-            if (!h) return fail("out of device memory for the experts' prompt staging");
-            staging_.push_back(h);
+        if (vmm) {
+            for (uint64_t at = 0; at < spill_.staging; at += gran) {
+                const unsigned long long h = core::vmm::create(gran);
+                if (!h) return fail("out of device memory for the experts' prompt staging");
+                staging_.push_back(h);
+            }
+        } else {
+            if (cudaMalloc((void**) &plain_staging_, spill_.staging) != cudaSuccess)
+                return fail("out of device memory for the experts' prompt staging");
         }
     }
     for (int l = 0; l < g.n_layers; ++l) {
@@ -890,28 +899,40 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         } else {
             // the kept experts in their own backing, the RAM ones' slots over the shared staging; their blobs in pinned RAM
             const int keep = g.n_expert - spill_.n_spill[(size_t) l];
-            Range r;
-            r.bytes = (eb + kSlotGuard + gran - 1) / gran * gran;
-            r.own = ((uint64_t) keep * w.expert_stride + gran - 1) / gran * gran;
-            if (!(r.va = core::vmm::reserve(r.bytes))) return fail("cannot reserve the address range of layer " + std::to_string(l) + "'s experts");
-            if (r.own && !(r.handle = core::vmm::map(r.va, r.own))) {
-                core::vmm::release_range(r.va, r.bytes);
-                return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
+            uint64_t own_b = 0;
+            if (vmm) {
+                Range r;
+                r.bytes = (eb + kSlotGuard + gran - 1) / gran * gran;
+                r.own = ((uint64_t) keep * w.expert_stride + gran - 1) / gran * gran;
+                if (!(r.va = core::vmm::reserve(r.bytes))) return fail("cannot reserve the address range of layer " + std::to_string(l) + "'s experts");
+                if (r.own && !(r.handle = core::vmm::map(r.va, r.own))) {
+                    core::vmm::release_range(r.va, r.bytes);
+                    return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
+                }
+                for (uint64_t at = r.own; at < r.bytes; at += gran) {
+                    if (core::vmm::map_handle(r.va + at, gran, staging_[(size_t) ((at - r.own) / gran)])) continue;
+                    core::vmm::unmap_only(r.va + r.own, at - r.own);
+                    if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
+                    core::vmm::release_range(r.va, r.bytes);
+                    return fail("cannot map the prompt staging under layer " + std::to_string(l) + "'s experts");
+                }
+                ranges_.push_back(r);
+                w.experts = r.va;
+                own_b = r.own;
+            } else {
+                own_b = (uint64_t) keep * w.expert_stride;
+                if (own_b > 0) {
+                    if (!(w.experts = device_buf(own_b)))
+                        return fail("out of device memory loading layer " + std::to_string(l) + "'s experts");
+                } else {
+                    w.experts = nullptr;
+                }
             }
-            for (uint64_t at = r.own; at < r.bytes; at += gran) {
-                if (core::vmm::map_handle(r.va + at, gran, staging_[(size_t) ((at - r.own) / gran)])) continue;
-                core::vmm::unmap_only(r.va + r.own, at - r.own);
-                if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
-                core::vmm::release_range(r.va, r.bytes);
-                return fail("cannot map the prompt staging under layer " + std::to_string(l) + "'s experts");
-            }
-            ranges_.push_back(r);
-            w.experts = r.va;
             w.n_spill = spill_.n_spill[(size_t) l];
             uint8_t* host = spill_host_ + host_at[(size_t) l];
             w.spill_host = host;
             spill_arena_[(size_t) l] = host;
-            if (w.expert_stride != el.blob_bytes && r.own) cudaMemset(w.experts, 0, r.own);
+            if (w.expert_stride != el.blob_bytes && own_b) cudaMemset(w.experts, 0, own_b);
             for (int e = 0; e < g.n_expert; ++e) {
                 const int s = slot[(size_t) e];
                 core::LoadItem it;
@@ -1634,8 +1655,13 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
                 has[(size_t) (s - keep)] = card[(size_t) (s - keep)] != nullptr;
             }
     const cudaStream_t st = (cudaStream_t) stream;
+    uint8_t* base = plain_staging_ ? plain_staging_ : w.experts;
+    if (plain_staging_ && keep > 0) {
+        if (cudaMemcpyAsync(plain_staging_, w.experts, (size_t) keep * w.expert_stride, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            return false;
+    }
     for (const StageOp& op : stage_plan(n, has.data(), want ? want + keep : nullptr, keep > 0)) {
-        uint8_t* dst = w.experts + (uint64_t) (keep + op.slot) * w.expert_stride;
+        uint8_t* dst = base + (uint64_t) (keep + op.slot) * w.expert_stride;
         const cudaError_t e =
             op.kind == StageOp::Guard ? cudaMemsetAsync(dst, 0, kSlotGuard, st)
             : op.kind == StageOp::Card

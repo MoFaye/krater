@@ -31,8 +31,11 @@ __device__ __forceinline__ uint32_t e2m1x2_byte_to_f16x2(uint32_t byte) {
 }
 
 __device__ __forceinline__ uint32_t e2m1x2_byte_to_bf16x2(uint32_t byte) {
-    return uint32_t(e2m1_nibble_to_bf16_bits(byte & 0xFu)) |
-           (uint32_t(e2m1_nibble_to_bf16_bits((byte >> 4) & 0xFu)) << 16);
+    const uint32_t sel_hi = 0x000C000Cu | ((byte & 7u) << 8) | (((byte >> 4) & 7u) << 24);
+    const uint32_t sel_lo = 0x0C000C00u | (byte & 7u) | (((byte >> 4) & 7u) << 16);
+    const uint32_t hi = __builtin_amdgcn_perm(0x40404040u, 0x3F3F3F00u, sel_hi);
+    const uint32_t lo = __builtin_amdgcn_perm(0xC0804000u, 0xC0800000u, sel_lo);
+    return hi | lo | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
 }
 
 __device__ __forceinline__ uint32_t f16x2_to_bf16x2_bits(uint32_t f) {
@@ -117,39 +120,40 @@ __device__ __forceinline__ void cp_sync_masked_8(void* dst, const void* src, int
 
 // ---- Wave32 ldmatrix.sync.aligned.m8n8.x{2,4}[.trans] -------------------------------------------
 
-__device__ __forceinline__ const void* shfl_ptr_w32(const void* p, int src_lane) {
-    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
-    const uint32_t lo = __shfl(static_cast<uint32_t>(u), src_lane, 32);
-    const uint32_t hi = __shfl(static_cast<uint32_t>(u >> 32), src_lane, 32);
-    return reinterpret_cast<const void*>((static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo));
+template <class T>
+__device__ __forceinline__ const T __attribute__((address_space(3)))* shfl_lds_w32(const void* p, int src_lane) {
+    const auto* lp = (const char __attribute__((address_space(3)))*) p;
+    const uint32_t off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lp));
+    const uint32_t s = __shfl(off, src_lane, 32);
+    return (const T __attribute__((address_space(3)))*) (uintptr_t) s;
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    r0 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, g))[t];
-    r1 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, 8 + g))[t];
+    r0 = shfl_lds_w32<uint32_t>(p, g)[t];
+    r1 = shfl_lds_w32<uint32_t>(p, 8 + g)[t];
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    r0 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, g))[t];
-    r1 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, 8 + g))[t];
-    r2 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, 16 + g))[t];
-    r3 = reinterpret_cast<const uint32_t*>(shfl_ptr_w32(p, 24 + g))[t];
+    r0 = shfl_lds_w32<uint32_t>(p, g)[t];
+    r1 = shfl_lds_w32<uint32_t>(p, 8 + g)[t];
+    r2 = shfl_lds_w32<uint32_t>(p, 16 + g)[t];
+    r3 = shfl_lds_w32<uint32_t>(p, 24 + g)[t];
 }
 
 __device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    const auto* p0e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 2 * t));
-    const auto* p0o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 2 * t + 1));
-    const auto* p1e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 8 + 2 * t));
-    const auto* p1o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 8 + 2 * t + 1));
+    const auto* p0e = shfl_lds_w32<uint16_t>(p, 2 * t);
+    const auto* p0o = shfl_lds_w32<uint16_t>(p, 2 * t + 1);
+    const auto* p1e = shfl_lds_w32<uint16_t>(p, 8 + 2 * t);
+    const auto* p1o = shfl_lds_w32<uint16_t>(p, 8 + 2 * t + 1);
     r0 = uint32_t(p0e[g]) | (uint32_t(p0o[g]) << 16);
     r1 = uint32_t(p1e[g]) | (uint32_t(p1o[g]) << 16);
 }
@@ -159,14 +163,14 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, ui
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    const auto* p0e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 2 * t));
-    const auto* p0o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 2 * t + 1));
-    const auto* p1e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 8 + 2 * t));
-    const auto* p1o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 8 + 2 * t + 1));
-    const auto* p2e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 16 + 2 * t));
-    const auto* p2o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 16 + 2 * t + 1));
-    const auto* p3e = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 24 + 2 * t));
-    const auto* p3o = reinterpret_cast<const uint16_t*>(shfl_ptr_w32(p, 24 + 2 * t + 1));
+    const auto* p0e = shfl_lds_w32<uint16_t>(p, 2 * t);
+    const auto* p0o = shfl_lds_w32<uint16_t>(p, 2 * t + 1);
+    const auto* p1e = shfl_lds_w32<uint16_t>(p, 8 + 2 * t);
+    const auto* p1o = shfl_lds_w32<uint16_t>(p, 8 + 2 * t + 1);
+    const auto* p2e = shfl_lds_w32<uint16_t>(p, 16 + 2 * t);
+    const auto* p2o = shfl_lds_w32<uint16_t>(p, 16 + 2 * t + 1);
+    const auto* p3e = shfl_lds_w32<uint16_t>(p, 24 + 2 * t);
+    const auto* p3o = shfl_lds_w32<uint16_t>(p, 24 + 2 * t + 1);
     r0 = uint32_t(p0e[g]) | (uint32_t(p0o[g]) << 16);
     r1 = uint32_t(p1e[g]) | (uint32_t(p1o[g]) << 16);
     r2 = uint32_t(p2e[g]) | (uint32_t(p2o[g]) << 16);

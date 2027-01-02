@@ -223,6 +223,10 @@ public:
     /// the arena. `from_copies` false: every one from RAM (a read beside decode windows, whose grows may move the
     /// copies meanwhile); when true, the copies are the copy source. False when a copy could not be queued.
     bool stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const;
+    /// Base pointer for layer l's experts during prompt staging (plain_staging_ on non-VMM spilled layers, else w.experts).
+    uint8_t* prompt_experts(int l) const {
+        return (plain_staging_ && layers_[(size_t) l].n_spill > 0) ? plain_staging_ : layers_[(size_t) l].experts;
+    }
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
@@ -335,7 +339,8 @@ private:
     };
     SpillPlan spill_;
     std::vector<Range> ranges_;
-    std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
+    std::vector<unsigned long long> staging_;
+    uint8_t* plain_staging_ = nullptr;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
     std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)

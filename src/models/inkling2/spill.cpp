@@ -11,7 +11,8 @@ uint64_t round_up(uint64_t v, uint64_t g) { return g ? (v + g - 1) / g * g : v; 
 
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err, const std::vector<int>& visits, const std::vector<uint64_t>& resident) {
+                std::string& err, const std::vector<int>& visits, const std::vector<uint64_t>& resident,
+                bool full_staging) {
     out = SpillPlan{};
     out.slot.assign((size_t) n_layers, {});
     out.n_spill.assign((size_t) n_layers, 0);
@@ -55,7 +56,10 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
     std::vector<uint8_t> away((size_t) n_layers * n_expert, 0);
     // a spilled layer's device bytes: its kept slots, rounded up; the rest of its range is the shared staging
     const auto own = [&](int l) { return round_up((uint64_t) (n_expert - out.n_spill[(size_t) l]) * stride[(size_t) l], gran); };
-    const auto tail = [&](int l) { return round_up((uint64_t) n_expert * stride[(size_t) l] + kSlotGuard, gran) - own(l); };
+    const auto tail = [&](int l) {
+        const uint64_t whole = round_up((uint64_t) n_expert * stride[(size_t) l] + kSlotGuard, gran);
+        return full_staging ? whole : whole - own(l);
+    };
     // each pair changes only its own layer's bytes, and a layer's tail only grows as it gives experts up (its own bytes
     // shrink), so the layers' bytes are a running sum and the staging a running maximum
     uint64_t layers_b = out.full;

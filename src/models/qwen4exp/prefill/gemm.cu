@@ -437,6 +437,8 @@ static __device__ __forceinline__ void lds_barrier_gfx11() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     __builtin_amdgcn_s_barrier();
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+    basalt_lds_barrier();
 #else
     __syncthreads();
 #endif

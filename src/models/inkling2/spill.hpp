@@ -46,7 +46,8 @@ struct SpillPlan {
 /// counted as the caller charged them. False with `err` when even every expert in RAM does not free `need`.
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err, const std::vector<int>& visits = {}, const std::vector<uint64_t>& resident = {});
+                std::string& err, const std::vector<int>& visits = {}, const std::vector<uint64_t>& resident = {},
+                bool full_staging = false);
 
 /// One step of a prompt chunk's staging of a spilled layer: `n` RAM slots from `slot` (0 = the layer's first RAM slot)
 /// copied from their adjacent RAM blobs, one slot copied from its card copy, or the zeroed guard at one slot's start.
