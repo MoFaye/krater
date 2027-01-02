@@ -615,6 +615,10 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
     }
 
     if constexpr (NT == 2) {
+#if defined(BASALT_HIP_GFX11)
+        // Round each gated stream before summing, as in the one-token and wider reads.
+#pragma STDC FP_CONTRACT OFF
+#endif
         const float4* lp0 = reinterpret_cast<const float4*>(lo + (std::size_t) t0 * kHipRank + k);
         const float4* lp1 = reinterpret_cast<const float4*>(lo + (std::size_t) (t0 + 1) * kHipRank + k);
         const float4 l0_0 = lp0[0], l0_1 = lp0[1], l0_2 = lp0[2], l0_3 = lp0[3];
