@@ -132,15 +132,21 @@ __global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window);
     const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * (hd + 2);
-    if (threadIdx.x == 0) {
+    if (threadIdx.x < 32) {
+        const int lane = threadIdx.x;
         float M = -INFINITY;
-        for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
+        for (int c = lane; c < sp.chunks; c += 32) M = fmaxf(M, part[(size_t) c * (hd + 2)]);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, off));
         float L = 0.f;
-        for (int c = 0; c < sp.chunks; ++c) {
-            wt[c] = expf(part[(size_t) c * (hd + 2)] - M);
-            L += part[(size_t) c * (hd + 2) + 1] * wt[c];
+        for (int c = lane; c < sp.chunks; c += 32) {
+            const float w = expf(part[(size_t) c * (hd + 2)] - M);
+            wt[c] = w;
+            L += part[(size_t) c * (hd + 2) + 1] * w;
         }
-        inv_l = 1.0f / L;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) L += __shfl_xor_sync(0xffffffffu, L, off);
+        if (lane == 0) inv_l = 1.0f / L;
     }
     __syncthreads();
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {

@@ -140,8 +140,13 @@ public:
     int window_rows() const;
     core::SharedKvPool& kv_pool() { return kv_pool_; }
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
-    /// What a running session takes from the pool at least (set by each session made).
-    void set_least(uint64_t bytes) { least_ = bytes; }
+    /// Pool accounting reported by each session: minimum backing, additional pool growth for a full context,
+    /// and bytes already backed in device memory (non-zero when VMM falls back to plain allocations).
+    void set_pool_accounting(uint64_t least, uint64_t full_growth, uint64_t pre_backed) {
+        least_ = least;
+        full_growth_ = full_growth;
+        pre_backed_ = pre_backed;
+    }
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
     /// One conversation's window rings, whole (the KV pool maps them as far as the conversation reaches).
@@ -161,7 +166,7 @@ private:
     bool pooled_ = false;
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
-    uint64_t least_ = 0, pool_spare_ = 0;
+    uint64_t least_ = 0, full_growth_ = 0, pre_backed_ = 0, pool_spare_ = 0;
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows

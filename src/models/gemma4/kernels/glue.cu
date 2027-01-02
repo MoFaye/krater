@@ -19,7 +19,7 @@ namespace {
 namespace bk = basalt::kernels;
 
 constexpr int kThreads = 256;
-constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k experts' rows, fixed-order 32-warp reduction
+constexpr int kEndThreads = 256;    // ffn_end: one block per row reads its k experts' rows, fixed-order 8-warp reduction
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -144,6 +144,7 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     bk::pdl_launch_dependents();
     constexpr int kEndWarps = kEndThreads / 32;
     __shared__ float red[4][kEndWarps];
+    __shared__ float sw[32];
     extern __shared__ float sm[];   // [2][width]: the MLP part, then the experts' sum
     const int r = blockIdx.x;
     const int lane = threadIdx.x & 31;
@@ -153,14 +154,25 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     const float* mlp = f.mlp + (size_t) r * width;
     float ss_a = 0.f;
     if (f.experts) {
+        const bool cached_w = (f.k <= 32);
+        if (cached_w) {
+            if (threadIdx.x < f.k) sw[threadIdx.x] = f.weights[(size_t) r * f.k + threadIdx.x];
+            __syncthreads();
+        }
+        const float* exp_base = f.experts + (size_t) r * f.k * width;
         float ss1 = 0.f, ss2 = 0.f;
         for (int i = threadIdx.x; i < width; i += kEndThreads) {
             float s = 0.f;
-            for (int k = 0; k < f.k; ++k) s += f.weights[(size_t) r * f.k + k] * f.experts[((size_t) r * f.k + k) * width + i];
-            b[i] = s;
+            if (cached_w) {
+                for (int k = 0; k < f.k; ++k) s = fmaf(sw[k], exp_base[(size_t) k * width + i], s);
+            } else {
+                for (int k = 0; k < f.k; ++k) s = fmaf(f.weights[(size_t) r * f.k + k], exp_base[(size_t) k * width + i], s);
+            }
             const float mv = mlp[i];
-            ss1 += mv * mv;
-            ss2 += s * s;
+            a[i] = mv;
+            b[i] = s;
+            ss1 = fmaf(mv, mv, ss1);
+            ss2 = fmaf(s, s, ss2);
         }
         ss1 = warp_sum(ss1);
         ss2 = warp_sum(ss2);
@@ -178,9 +190,9 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         const float i1 = 1.0f / sqrtf(tot1 / (float) width + f.eps);
         const float i2 = 1.0f / sqrtf(tot2 / (float) width + f.eps);
         for (int i = threadIdx.x; i < width; i += kEndThreads) {
-            const float av = mlp[i] * i1 * f.n1[i] + b[i] * i2 * f.n2[i];
+            const float av = a[i] * i1 * f.n1[i] + b[i] * i2 * f.n2[i];
             a[i] = av;
-            ss_a += av * av;
+            ss_a = fmaf(av, av, ss_a);
         }
     } else {
         for (int i = threadIdx.x; i < width; i += kEndThreads) {

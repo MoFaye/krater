@@ -241,7 +241,7 @@ public:
         logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
         if (pooled) {   // what a running slot takes from the pool at least, its window graphs counted in it
             pooled_.set_unmapped(kSessionGraphs);
-            m_.set_least(pooled_.least_backing());
+            m_.set_pool_accounting(pooled_.least_backing(), pooled_.growth(m_.context()), pooled_.backing());
         }
         if (const DrafterWeights* dw = m_.drafter()) {
             tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
