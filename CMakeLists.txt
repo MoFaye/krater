@@ -3696,6 +3696,12 @@ if(BUILD_TESTING)
     target_link_libraries(head_topk_parity PRIVATE model_qwen4exp_kernels kernels_tile ${_gpu_runtime_target})
     basalt_gpu_test(NAME head_topk_parity COMMAND head_topk_parity)
 
+    add_executable(draft_mix_parity tests/kernels/draft_mix_parity.cpp)
+    target_include_directories(draft_mix_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(draft_mix_parity PRIVATE kernels_tile window_gemm kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME draft_mix_parity COMMAND draft_mix_parity)
+    set_tests_properties(draft_mix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
     target_include_directories(q80_screen_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(q80_screen_parity PRIVATE kernels ${_gpu_runtime_target})
