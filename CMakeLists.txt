@@ -3702,6 +3702,12 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME draft_mix_parity COMMAND draft_mix_parity)
     set_tests_properties(draft_mix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+    add_executable(q8_draft_parity tests/kernels/q8_draft_parity.cpp)
+    target_include_directories(q8_draft_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(q8_draft_parity PRIVATE kernels_tile kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME q8_draft_parity COMMAND q8_draft_parity)
+    set_tests_properties(q8_draft_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
     target_include_directories(q80_screen_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(q80_screen_parity PRIVATE kernels ${_gpu_runtime_target})

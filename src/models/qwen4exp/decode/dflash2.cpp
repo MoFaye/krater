@@ -175,7 +175,8 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t mix = kernels::draft_mix::takes(N, c.conv_group, c.block)
                              ? (uint64_t) c.layers * 2 * kernels::draft_mix::kWeightBytes + (uint64_t) c.block * (N + 4 * groups) * 4
                              : 0;
-    return section_bytes + rings + taps + topk + solo + mix + (uint64_t) rows * per_row + att + (64ull << 20);
+    const uint64_t dq = (uint64_t) kernels::q8mma::dq_bytes(std::max(N, (int64_t) c.ff), c.block);   // the draft's activations in int8
+    return section_bytes + rings + taps + topk + solo + mix + dq + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -337,7 +338,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // in place
     void* q8_tmp = nullptr;
     size_t q8_cap = 0;
-    auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
+    int64_t dq_k = 0;
+    auto mat = [&](const std::string& name, int64_t rows, int64_t K, bool row_scale = false) -> Mat {
         Mat m;
         uint64_t off = 0;
         std::string type;
@@ -374,6 +376,12 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
         wg::q8_planes(q8_tmp, rows, K, w, nullptr);
         m.fmt = wg::Format::Q8;
+        // gfx11: the draft's projections on the int8 matrix instruction, which takes one scale a row
+        if (row_scale && c_.block <= 8 && kernels::q8mma::dq_takes(K, rows)) {
+            kernels::q8mma::dq_row_scales(w, rows, K, nullptr);
+            m.row_scaled = true;
+            dq_k = std::max(dq_k, K);
+        }
         return m;
     };
     const int groups = (int) (N / c_.conv_group);
@@ -391,13 +399,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int l = 0; l < c_.layers && err.empty(); ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         Layer& D = L_[(size_t) l];
-        D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
-        D.k = mat(p + "self_attn.k_proj.weight", KV, N);
-        D.v = mat(p + "self_attn.v_proj.weight", KV, N);
+        D.q = mat(p + "self_attn.q_proj.weight", AQ, N, true);
+        D.k = mat(p + "self_attn.k_proj.weight", KV, N, true);
+        D.v = mat(p + "self_attn.v_proj.weight", KV, N, true);
         D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
-        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
-        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
-        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
+        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N, true);
+        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N, true);
+        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff, true);
         D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
         D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
         // a call's matrices share one format (q, k and v; gate and up; the commit's k and v)
@@ -423,6 +431,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 *mix = d;
             }
     }
+    if (dq_k != 0) dq_ = dev((size_t) kernels::q8mma::dq_bytes(dq_k, c_.block), ok);
+    if (!ok) { err = "dflash2: out of device memory for the draft's activations"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
     host.shrink_to_fit();
@@ -616,6 +626,17 @@ void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const
         for (int i = 0; i < cl.n; ++i) cl.m[i] = {w[i0 + i]->w, rows[i0 + i], w[i0 + i]->scale, y[i0 + i], rows[i0 + i]};
         wg::gemm(cl, act, T, ws, s);
     }
+}
+
+void Dflash2Drafter::draft_gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, cudaStream_t s,
+                                kernels::q8mma::Table table) const {
+    const int B = c_.block;
+    if (dq_ == nullptr || !std::all_of(w, w + n, [](const Mat* m) { return m->row_scaled; }))
+        return gemm(w, rows, y, n, K, act_, B, lane_[0].ws, s, table);
+    kernels::q8mma::Seg sg[kernels::q8mma::kMaxSegs];
+    for (int i = 0; i < n; ++i) sg[i] = {w[i]->w, w[i]->w + rows[i] * K, (int) rows[i], y[i], rows[i]};
+    kernels::q8mma::dq_quant(static_cast<const uint16_t*>(act_), K, B, dq_, s);
+    kernels::q8mma::dq_run(sg, n, K, dq_, B, s);
 }
 
 // layers l0 .. l1 - 1's K and V rows of the committed context (ln.act, T rows) in one launch: layer l's at kb / vb +
@@ -870,7 +891,7 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
             const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
             float* y[3] = {q_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+            draft_gemm(w, r, y, 3, N, s);
         }
         if (use_pos_dev) {
             kernels::PrepSegs ps;
@@ -914,14 +935,14 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+            draft_gemm(w, r, y, 2, N, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
         {
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            draft_gemm(w, r, y, 1, c_.ff, s, kernels::q8mma::Table::Projection);
         }
         if (!mix || l + 1 == c_.layers) close(D.base_f);
     }
