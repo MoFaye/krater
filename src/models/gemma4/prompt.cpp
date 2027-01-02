@@ -314,15 +314,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
 #if defined(BASALT_BACKEND_HIP)
-            // On gfx12 (RDNA4) with FP8 KV, reading the 1-byte FP8 cache directly with hardware cvt_pk_f32_fp8
-            // cuts memory traffic 4x vs deriving separate FP16 K and V tiles (and is bitwise identical).
-            static const bool is_gfx12 = []() {
+            // On RDNA (gfx10/11/12) with FP8 KV, reading the 1-byte FP8 cache directly in
+            // attn_mma_kernel (hardware cvt_pk_f32_fp8 on gfx12, LDS LUT on gfx10/11) cuts memory
+            // traffic 4x and avoids quadratic derive_keys passes over 0..pos0+rows.
+            static const bool direct_f8_one = []() {
                 int dev = 0;
                 (void) cudaGetDevice(&dev);
                 cudaDeviceProp prop{};
-                return cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 12;
+                return cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 10;
             }();
-            if (!f8 || !is_gfx12)
+            if (!f8 || !direct_f8_one)
 #endif
             {
                 derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);

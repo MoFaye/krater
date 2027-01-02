@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -18,7 +19,7 @@ namespace {
 namespace bk = basalt::kernels;
 
 constexpr int kThreads = 256;
-constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k experts' rows, so the block is wide
+constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k experts' rows, fixed-order 32-warp reduction
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -132,29 +133,69 @@ __global__ void __launch_bounds__(kThreads) gelu_mul_vec4_kernel(const float* __
 
 // One row: the experts' sum (slot order) and the MLP output normed and added, the sum normed, the residual and the scalar.
 // `buf` holds the row's experts' sum while the norms read it.
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
+    constexpr int kEndWarps = kEndThreads / 32;
+    __shared__ float red[4][kEndWarps];
     extern __shared__ float sm[];   // [2][width]: the MLP part, then the experts' sum
     const int r = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
     float* a = sm;
     float* b = sm + width;
     const float* mlp = f.mlp + (size_t) r * width;
+    float ss_a = 0.f;
     if (f.experts) {
+        float ss1 = 0.f, ss2 = 0.f;
         for (int i = threadIdx.x; i < width; i += kEndThreads) {
             float s = 0.f;
             for (int k = 0; k < f.k; ++k) s += f.weights[(size_t) r * f.k + k] * f.experts[((size_t) r * f.k + k) * width + i];
             b[i] = s;
+            const float mv = mlp[i];
+            ss1 += mv * mv;
+            ss2 += s * s;
+        }
+        ss1 = warp_sum(ss1);
+        ss2 = warp_sum(ss2);
+        if (lane == 0) {
+            red[0][warp] = ss1;
+            red[1][warp] = ss2;
         }
         __syncthreads();
-        const float i1 = inv_rms<kEndThreads>(mlp, width, f.eps);
-        const float i2 = inv_rms<kEndThreads>(b, width, f.eps);
-        for (int i = threadIdx.x; i < width; i += kEndThreads) a[i] = mlp[i] * i1 * f.n1[i] + b[i] * i2 * f.n2[i];
+        float tot1 = 0.f, tot2 = 0.f;
+#pragma unroll
+        for (int w = 0; w < kEndWarps; ++w) {
+            tot1 += red[0][w];
+            tot2 += red[1][w];
+        }
+        const float i1 = 1.0f / sqrtf(tot1 / (float) width + f.eps);
+        const float i2 = 1.0f / sqrtf(tot2 / (float) width + f.eps);
+        for (int i = threadIdx.x; i < width; i += kEndThreads) {
+            const float av = mlp[i] * i1 * f.n1[i] + b[i] * i2 * f.n2[i];
+            a[i] = av;
+            ss_a += av * av;
+        }
     } else {
-        for (int i = threadIdx.x; i < width; i += kEndThreads) a[i] = mlp[i];
+        for (int i = threadIdx.x; i < width; i += kEndThreads) {
+            const float av = mlp[i];
+            a[i] = av;
+            ss_a += av * av;
+        }
     }
+    ss_a = warp_sum(ss_a);
+    if (lane == 0) red[2][warp] = ss_a;
     __syncthreads();
-    const float ip = inv_rms<kEndThreads>(a, width, f.eps);
+    float tot_a = 0.f;
+#pragma unroll
+    for (int w = 0; w < kEndWarps; ++w) tot_a += red[2][w];
+    const float ip = 1.0f / sqrtf(tot_a / (float) width + f.eps);
     const float sc = f.scalar[0];
     float* x = f.x + (size_t) r * width;
     float ss = 0.f;
@@ -165,7 +206,13 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         ss += v * v;
     }
     if (!f.next_w) return;
-    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps);
+    ss = warp_sum(ss);
+    if (lane == 0) red[3][warp] = ss;
+    __syncthreads();
+    float tot_n = 0.f;
+#pragma unroll
+    for (int w = 0; w < kEndWarps; ++w) tot_n += red[3][w];
+    const float in = 1.0f / sqrtf(tot_n / (float) width + f.eps);
     for (int i = threadIdx.x; i < width; i += kEndThreads) {
         const float v = b[i] * in * f.next_w[i];
         if (f.act) static_cast<uint16_t*>(f.act)[(size_t) r * width + i] = bk::bf16_from_f32(v);
@@ -320,7 +367,17 @@ void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, in
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
     const size_t smem = (size_t) 2 * width * sizeof(float);
-    cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    static std::atomic<size_t> configured[64]{};
+    if (dev >= 0 && dev < 64) {
+        if (smem > configured[dev].load(std::memory_order_relaxed)) {
+            (void) cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            configured[dev].store(smem, std::memory_order_relaxed);
+        }
+    } else {
+        (void) cudaFuncSetAttribute(ffn_end_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    }
     bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream, f, width);
     check("ffn_end");
 }

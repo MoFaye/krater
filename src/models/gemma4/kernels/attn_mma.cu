@@ -24,6 +24,7 @@
 #include "basalt/gpu/hip_mma.cuh"
 #endif
 
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -162,6 +163,9 @@ template <int HD, int RG, int NS, bool DEC, bool DIRECT, int KK = kKeys>
 __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<HD, RG, NS, KK>;
     constexpr int KS = C::SW / 16, NT = C::SW / 8;   // a slice's 16-dim steps and 8-dim output tiles
+#if defined(BASALT_HIP_GFX11)
+    if constexpr (KS > 8) return;   // KS=16 instantiations are only dispatched on gfx12
+#endif
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -285,7 +289,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
     }
 #else
 #if defined(BASALT_HIP_GFX11)
-    constexpr bool kHalfWarpQ = DEC || (KS > 8);
+    constexpr bool kHalfWarpQ = DEC || (KS >= 8);
 #else
     constexpr bool kHalfWarpQ = DEC;
 #endif
@@ -700,11 +704,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         v8f32 s[C::kSub];
 #pragma unroll
         for (int sb = 0; sb < C::kSub; ++sb) s[sb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#if defined(BASALT_HIP_GFX11)
-#pragma unroll 1
-#else
 #pragma unroll
-#endif
         for (int ks = 0; ks < KS; ++ks) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
@@ -932,10 +932,14 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         if (active) {
             l = l * corr + sum;
             m = mn;
+        }
+        if (__any_sync(0xffffffffu, active && corr != 1.f)) {
+            if (active && corr != 1.f) {
 #pragma unroll
-            for (int dt = 0; dt < KS; ++dt) {
+                for (int dt = 0; dt < KS; ++dt) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) o[dt][i] *= corr;
+                    for (int i = 0; i < 8; ++i) o[dt][i] *= corr;
+                }
             }
         }
 
@@ -1029,11 +1033,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                 if (active && !partial) o[dt] = o_next;
             }
 #else
-#if defined(BASALT_HIP_GFX11)
-#pragma unroll 1
-#else
 #pragma unroll
-#endif
             for (int dt = 0; dt < KS; ++dt) {
                 const int d_row = ds * C::SW + dt * 16 + l_row;
                 v8f32 o_next = o[dt];
@@ -1077,11 +1077,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                                 if (j == ki_k) pk = static_cast<float>(pf[sb][j]);
                         }
                     }
-#if defined(BASALT_HIP_GFX11)
-#pragma unroll 1
-#else
 #pragma unroll
-#endif
                     for (int dt = 0; dt < KS; ++dt) {
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
@@ -1979,18 +1975,33 @@ void launch_decode_gfx12(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st)
 }
 #endif
 
+template <int HD, int RG, int NS, bool DEC, bool DIRECT, int KK>
+void launch_inst(const MmaArgs& a, int rows, dim3 grid, size_t smem, cudaStream_t st) {
+    using C = Cfg<HD, RG, NS, KK>;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    static std::atomic<size_t> configured[64]{};
+    if (dev >= 0 && dev < 64) {
+        if (smem > configured[dev].load(std::memory_order_relaxed)) {
+            (void) cudaFuncSetAttribute(attn_mma_kernel<HD, RG, NS, DEC, DIRECT, KK>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            configured[dev].store(smem, std::memory_order_relaxed);
+        }
+    } else {
+        (void) cudaFuncSetAttribute(attn_mma_kernel<HD, RG, NS, DEC, DIRECT, KK>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    }
+    bk::launch_pdl(attn_mma_kernel<HD, RG, NS, DEC, DIRECT, KK>, grid, dim3(C::kThreads), smem, st, a, rows);
+}
+
 template <int HD, int RG, int NS, bool DEC, int KK = kKeys>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<HD, RG, NS, KK>;
     const int raw_stage = KK * HD * kv_elem_bytes(a.kv_type) * (a.sh.one ? 1 : 2);
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
     const size_t smem = C::smem(raw_stage, direct, DEC && !direct && a.sh.one);
-    const auto run = [&](auto kernel) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-        bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
-    };
-    if (direct) run(attn_mma_kernel<HD, RG, NS, DEC, true, KK>);
-    else run(attn_mma_kernel<HD, RG, NS, DEC, false, KK>);
+    if (direct) launch_inst<HD, RG, NS, DEC, true, KK>(a, rows, grid, smem, st);
+    else launch_inst<HD, RG, NS, DEC, false, KK>(a, rows, grid, smem, st);
 }
 
 void check_shape(const LayerShape& sh) {
