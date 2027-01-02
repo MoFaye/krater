@@ -106,6 +106,24 @@ multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the 
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
 
+### Two-token hyper-connection reads on gfx11
+
+The two-token FP8 up projection rounds each gated product before adding the four streams. On an RX 7900 XTX
+(gfx1100), this removed all 12 differences in `hc_fp8_mix_parity` across widths 1–8 compared with `bd9399c`.
+Only the two-token mixed outputs changed in the reference test, by at most 1.20e-7 in absolute value.
+
+The [quality suite](quality-suite.md) smoke sample covered 21 conversations and 13,288 assistant rows against the
+Qwen4-35B-A3B BF16 reference. Both runs used the Krater NVFP4 pack with all 10,240 expert slots in VRAM, NVFP4 KV,
+a 5,120-token context and teacher-forced windows of two (`--ppl-t 2 --smoke`). Errors use 2,000 conversation
+bootstrap resamples.
+
+| Rounding | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| `bd9399c` | 0.063982 ± 0.013921 | 93.98 ± 0.99% | 1.050800 ± 0.012318 |
+| Separate products | 0.064303 ± 0.013937 | 93.98 ± 0.99% | 1.050692 ± 0.012315 |
+
+Only one conversation had different score rows. The paired KLD change was +0.000321 ± 0.000349.
+
 ### KV cache
 
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
