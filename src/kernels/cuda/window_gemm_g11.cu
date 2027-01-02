@@ -71,11 +71,12 @@ __device__ __forceinline__ float half_of(uint32_t two, int i) {
 #define GLOBAL_PTR(T) const __attribute__((address_space(1))) T*
 #endif
 
-template <bool GLU, int SL, int kTiles, int kWaves>
+template <bool GLU, int SL, int kTiles, int kWaves, int kMaxM>
 __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a) {
 #if defined(BASALT_HIP_GFX11)
     constexpr int kPartRows = 16 * kTiles, kParts = kWaves / SL, kOut = GLU ? kParts / 2 : kParts;   // parts of a block, parts of its output rows
-    __shared__ float sums[kParts][SL][32][kTiles * 8];
+    // Lane innermost for conflict-free 32-bank LDS stores and epilogue reads.
+    __shared__ float sums[kParts][SL][kTiles * kMaxM][32];
     const int w8 = threadIdx.x >> 5, wave = w8 % SL, part = w8 / SL, lane = threadIdx.x & 31, l16 = lane & 15;
     int mi = 0;
     if constexpr (!GLU)
@@ -97,9 +98,11 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
     const auto xb = (GLOBAL_PTR(char)) a.act;
     uint32_t wo = (uint32_t) l16 * (uint32_t) (a.K / 2) + 32u * k0, so = 16u * l16 + 512u * k0;
     uint32_t xo = (uint32_t) min(l16, a.T - 1) * (uint32_t) (2 * a.K) + 128u * k0;
-    basalt::gpu::wmma_v8f32 acc[kTiles];
+    float acc[kTiles][kMaxM];
 #pragma unroll
-    for (int t = 0; t < kTiles; ++t) acc[t] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int t = 0; t < kTiles; ++t)
+#pragma unroll
+        for (int m = 0; m < kMaxM; ++m) acc[t][m] = 0.0f;
 #pragma unroll 1
     for (int k = k0; k < k1; k += 4) {
         const int nb = min(4, k1 - k);
@@ -122,7 +125,6 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
             uint4 x[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) x[i] = *(GLOBAL_PTR(uint4)) (xb + (xo + 128 * b + 16 * i));
-            asm volatile("" ::: "memory");
             uint32_t s2[kTiles][2];
 #pragma unroll
             for (int t = 0; t < kTiles; ++t) s2[t][0] = scales2(s[b][t], 0), s2[t][1] = scales2(s[b][t], 1);
@@ -145,8 +147,7 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
                     const basalt::gpu::wmma_v8f32 d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, zero);
                     const float sc = half_of(s2[t][g >> 1], g & 1);
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) acc[t][m] = fmaf(d[m], sc, acc[t][m]);
-                    asm volatile("" : "+v"(acc[t]));
+                    for (int m = 0; m < kMaxM; ++m) acc[t][m] = fmaf(d[m], sc, acc[t][m]);
                 }
             }
         }
@@ -155,20 +156,22 @@ __global__ void __launch_bounds__(kWaves * 32) wgemm_g11_kernel(const G11Args a)
 #pragma unroll
     for (int t = 0; t < kTiles; ++t)
 #pragma unroll
-        for (int m = 0; m < 8; ++m) sums[part][wave][lane][t * 8 + m] = acc[t][m];
+        for (int m = 0; m < kMaxM; ++m) sums[part][wave][t * kMaxM + m][lane] = acc[t][m];
     __syncthreads();
     auto total = [&](int p, int l, int r) {
-        float v = sums[p][0][l][r];
+        float v = sums[p][0][r][l];
 #pragma unroll
-        for (int i = 1; i < SL; ++i) v += sums[p][i][l][r];
+        for (int i = 1; i < SL; ++i) v += sums[p][i][r][l];
         return v * 256.0f;   // scales2
     };
-    // the output rows: kOut parts of 32 lanes with 16 sums each
+    // the output rows: kOut parts of 32 lanes with kTiles * kMaxM sums each
     const float sg = a.scale[mi] ? *a.scale[mi] : 1.0f, su = GLU && a.scale[1] ? *a.scale[1] : 1.0f;
+    constexpr int kR = kTiles * kMaxM;
 #pragma unroll
-    for (int f = threadIdx.x; f < kOut * kTiles * 256; f += kWaves * 32) {
-        const int pt = f / (256 * kTiles), l = f / (8 * kTiles) % 32, r = f % (8 * kTiles), col = 2 * (r & 7) + (l >> 4);
-        const int64_t row = rowb + pt * kPartRows + (r >> 3) * 16 + (l & 15);
+    for (int f = threadIdx.x; f < kOut * kR * 32; f += kWaves * 32) {
+        const int l = f & 31, r = (f >> 5) % kR, pt = f / (32 * kR);
+        const int ti_idx = r / kMaxM, m = r % kMaxM, col = 2 * m + (l >> 4);
+        const int64_t row = rowb + pt * kPartRows + ti_idx * 16 + (l & 15);
         if (col >= a.T || row >= a.rows[mi]) continue;
         const float gv = __fmul_rn(total(pt, l, r), sg);
         if constexpr (GLU) {
@@ -219,8 +222,15 @@ bool nvfp4_g11(const Call& c, const void* act, int T, void* stream) {
         const unsigned grid = glu ? (unsigned) a.tile0[1] : (unsigned) a.tile0[c.n];
         const auto go = [&](auto g, auto s, auto t, auto w) {
             constexpr int W = decltype(w)::value;
-            launch_pdl(wgemm_g11_kernel<decltype(g)::value, decltype(s)::value, decltype(t)::value, W>, dim3(grid), dim3(W * 32), 0,
-                       (cudaStream_t) stream, a);
+            constexpr bool G = decltype(g)::value;
+            constexpr int S = decltype(s)::value, Ti = decltype(t)::value;
+            if (a.T <= 2) {
+                launch_pdl(wgemm_g11_kernel<G, S, Ti, W, 1>, dim3(grid), dim3(W * 32), 0, (cudaStream_t) stream, a);
+            } else if (a.T <= 8) {
+                launch_pdl(wgemm_g11_kernel<G, S, Ti, W, 4>, dim3(grid), dim3(W * 32), 0, (cudaStream_t) stream, a);
+            } else {
+                launch_pdl(wgemm_g11_kernel<G, S, Ti, W, 8>, dim3(grid), dim3(W * 32), 0, (cudaStream_t) stream, a);
+            }
         };
         const std::integral_constant<int, 1> c1; const std::integral_constant<int, 2> c2; const std::integral_constant<int, 4> c4; const std::integral_constant<int, 8> c8;
         if (glu) go(std::true_type{}, c4, c2, c8);

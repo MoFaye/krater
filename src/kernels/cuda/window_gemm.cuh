@@ -240,7 +240,7 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
     constexpr bool kReuseSmemXchg = (ST == 1 && NM == 2 && C::kSmem >= (int) (RS * kRows * sizeof(float)));
     __shared__ float xchg_buf[(NM == 2 && !kReuseSmemXchg) ? RS * kRows : 1];
     float* const xchg = kReuseSmemXchg ? reinterpret_cast<float*>(smem) : xchg_buf;
-#if defined(BASALT_BACKEND_HIP) && !defined(__gfx1200__) && !defined(__gfx1201__)
+#if defined(BASALT_BACKEND_HIP) && !defined(BASALT_HIP_GFX11) && !defined(__gfx1200__) && !defined(__gfx1201__)
     constexpr bool kUseE2m1LdsLut = (F == (int) Format::Nvfp4);
 #else
     constexpr bool kUseE2m1LdsLut = false;
@@ -539,25 +539,30 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
                             const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
                             const uint32_t sb = ss[(rl & 31) * C::kScalePiece + (rl >> 5) * 4 + ks16];
                             const float sc_f = wgemm_e4m3_to_f32((uint8_t) sb);
-                            auto unpack4 = [&](uint32_t word, int dst) {
-                                const float2 p0 = e2m1_lut[word & 255u];
-                                const float2 p1 = e2m1_lut[(word >> 8) & 255u];
-                                const float2 p2 = e2m1_lut[(word >> 16) & 255u];
-                                const float2 p3 = e2m1_lut[word >> 24];
-                                auto pk = [&](float2 p) {
-                                    uint32_t u0, u1;
-                                    const float f0 = p.x * sc_f, f1 = p.y * sc_f;
-                                    __builtin_memcpy(&u0, &f0, 4);
-                                    __builtin_memcpy(&u1, &f1, 4);
-                                    return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+                            if constexpr (kUseE2m1LdsLut) {
+                                auto unpack4 = [&](uint32_t word, int dst) {
+                                    const float2 p0 = e2m1_lut[word & 255u];
+                                    const float2 p1 = e2m1_lut[(word >> 8) & 255u];
+                                    const float2 p2 = e2m1_lut[(word >> 16) & 255u];
+                                    const float2 p3 = e2m1_lut[word >> 24];
+                                    auto pk = [&](float2 p) {
+                                        uint32_t u0, u1;
+                                        const float f0 = p.x * sc_f, f1 = p.y * sc_f;
+                                        __builtin_memcpy(&u0, &f0, 4);
+                                        __builtin_memcpy(&u1, &f1, 4);
+                                        return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+                                    };
+                                    wu[dst + 0] = pk(p0);
+                                    wu[dst + 1] = pk(p1);
+                                    wu[dst + 2] = pk(p2);
+                                    wu[dst + 3] = pk(p3);
                                 };
-                                wu[dst + 0] = pk(p0);
-                                wu[dst + 1] = pk(p1);
-                                wu[dst + 2] = pk(p2);
-                                wu[dst + 3] = pk(p3);
-                            };
-                            unpack4(w.x, 0);
-                            unpack4(w.y, 4);
+                                unpack4(w.x, 0);
+                                unpack4(w.y, 4);
+                            } else {
+                                wgemm_nvfp4_8_to_bf16x4(w.x, sc_f, *reinterpret_cast<uint32_t(*)[4]>(wu));
+                                wgemm_nvfp4_8_to_bf16x4(w.y, sc_f, *reinterpret_cast<uint32_t(*)[4]>(wu + 4));
+                            }
                         }
                         basalt::gpu::wmma_v16bf16 vb;
                         __builtin_memcpy(&vb, wu, 32);
