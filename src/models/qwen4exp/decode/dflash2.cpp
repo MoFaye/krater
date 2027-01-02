@@ -5,6 +5,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/draft_mix.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -23,6 +24,7 @@
 #include <climits>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -169,7 +171,11 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
     const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
-    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    // draft_mix's form of the convolutions' kernels, and the second residual and kernel rows it alternates with
+    const uint64_t mix = kernels::draft_mix::takes(N, c.conv_group, c.block)
+                             ? (uint64_t) c.layers * 2 * kernels::draft_mix::kWeightBytes + (uint64_t) c.block * (N + 4 * groups) * 4
+                             : 0;
+    return section_bytes + rings + taps + topk + solo + mix + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -406,6 +412,17 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     }
     if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;
+    if (kernels::draft_mix::takes(N, c_.conv_group, c_.block)) {
+        for (Layer& D : L_)
+            for (const auto& [m, mix] : {std::pair{&D.conv_a, &D.mix_a}, std::pair{&D.conv_f, &D.mix_f}}) {
+                if (m->fmt == wg::Format::Nvfp4) continue;
+                void* d = dev(kernels::draft_mix::kWeightBytes, ok);
+                if (!ok) { err = "dflash2: out of device memory for convolution weights"; return false; }
+                const auto* w = static_cast<const uint8_t*>(m->w);
+                kernels::draft_mix::weights(w, m->fmt == wg::Format::Q8 ? w + (size_t) kernels::draft_mix::kRows * N : nullptr, d, nullptr);
+                *mix = d;
+            }
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
     host.shrink_to_fit();
@@ -445,6 +462,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);
+    if (kernels::draft_mix::takes(N, c_.conv_group, B)) {
+        x2_ = (float*) dev((size_t) B * N * 4, ok);
+        dyn2_ = (float*) dev((size_t) B * 4 * groups * 4, ok);
+    }
     q_ = (float*) dev((size_t) RB * AQ * 4, ok);
     qo_ = (float*) dev((size_t) RB * AQ * 4, ok);
     tmp_ = (float*) dev((size_t) RB * N * 4, ok);
@@ -804,18 +825,47 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
     rope.theta = c_.theta;
     // the block's kernels start as programmatic dependents (each stages its weights while the one before it finishes)
     std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+    // gfx11: a sublayer's closing convolution, the norm and the next one's opening convolution in one launch; the residual
+    // rows and the kernels then alternate between two buffers
+    bool mix = x2_ != nullptr;
+    for (const Layer& D : L_) mix = mix && D.mix_a != nullptr && D.mix_f != nullptr;
+    float *x = x_, *x2 = x2_, *dyn = dyn_, *dyn2 = dyn2_;
+    auto open = [&](const Mat& conv, const void* mix_w, const float* norm, const float* base, const float* closes) {
+        if (!mix) {
+            wg::norm_pack(x, norm, c_.eps, N, B, act_, xn_, s);
+            const Mat* w[1] = {&conv};
+            const int64_t r[1] = {4LL * groups};
+            float* y[1] = {dyn};
+            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+            kernels::dyn_conv2_bf16(xn_, dyn, 4LL * groups, base, act_, B, N, c_.conv_group, s, &segs);
+            return;
+        }
+        kernels::draft_mix::Args a;
+        a.x = x;
+        a.norm = norm;
+        a.eps = c_.eps;
+        a.w = mix_w;
+        a.base = base;
+        a.act = act_;
+        if (closes != nullptr) {
+            a.y = tmp_;
+            a.y_dyn = dyn;
+            a.y_base = closes + 2 * N;
+            a.x_out = x2;
+            std::swap(x, x2);
+            std::swap(dyn, dyn2);
+        }
+        a.dyn = dyn;
+        kernels::draft_mix::run(a, B, s);
+    };
+    auto close = [&](const float* base) {
+        kernels::dyn_conv2_add(tmp_, dyn + 2 * groups, 4LL * groups, base + 2 * N, x, B, N, c_.conv_group, s, &segs);
+    };
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         const Ring& rg = rings_[(size_t) sess][(size_t) l];
         // attention, between the convolution's two halves
-        wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, xn_, s);
-        {
-            const Mat* w[1] = {&D.conv_a};
-            const int64_t r[1] = {4LL * groups};
-            float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
-        }
-        kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_a, act_, B, N, c_.conv_group, s, &segs);
+        open(D.conv_a, D.mix_a, D.attn_norm, D.base_a, l > 0 ? L_[(size_t) l - 1].base_f : nullptr);
         {
             const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
@@ -857,16 +907,9 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+        if (!mix) close(D.base_a);
         // the MLP, likewise
-        wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, xn_, s);
-        {
-            const Mat* w[1] = {&D.conv_f};
-            const int64_t r[1] = {4LL * groups};
-            float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
-        }
-        kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, B, N, c_.conv_group, s, &segs);
+        open(D.conv_f, D.mix_f, D.post_norm, D.base_f, D.base_a);
         {
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
@@ -880,10 +923,10 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+        if (!mix || l + 1 == c_.layers) close(D.base_f);
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
-    wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
+    wg::norm_pack(x + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
                                 vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);

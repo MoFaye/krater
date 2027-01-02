@@ -1281,7 +1281,7 @@ set(_basalt_kernel_cu_srcs
 basalt_mark_hip_sources(${_basalt_kernel_cu_srcs})
 add_library(kernels STATIC ${_basalt_kernel_cu_srcs} src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
-set(_basalt_kernels_tile_cu_srcs src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
+set(_basalt_kernels_tile_cu_srcs src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu src/kernels/cuda/draft_mix.cu)
 basalt_mark_hip_sources(${_basalt_kernels_tile_cu_srcs})
 add_library(kernels_tile STATIC ${_basalt_kernels_tile_cu_srcs})
 if(BASALT_BACKEND STREQUAL "CUDA")

@@ -159,6 +159,7 @@ private:
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
+        const void *mix_a = nullptr, *mix_f = nullptr;   // conv_a and conv_f as draft_mix reads them (null: not in use)
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
@@ -213,6 +214,7 @@ private:
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
+    float *x2_ = nullptr, *dyn2_ = nullptr;   // draft_mix: the residual rows and kernels it writes next to those it reads
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
