@@ -288,6 +288,30 @@ void prompt(int64_t pos0, int rows) {
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
     std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, relative rms %.3g\n", (long long) pos0, rows, max_err, rel);
     check(rel < 2e-3 && max_err < 2e-2, "prompt NVFP4 against the double reference");
+    // Also exercise the gfx11 tiled WMMA prompt path (both single-strip and forced multi-strip) when available.
+    const size_t big_room = 32u * 1024 * 1024;
+    const size_t small_room = (((size_t) rows * H * 8) + 255) & ~(size_t) 255;
+    const size_t strip_room = small_room + 128u * 1024;   // forces multi-strip key tiling (~16 chunks per strip)
+    void* droom = nullptr;
+    ck(cudaMalloc(&droom, big_room));
+    for (size_t rb : {big_room, strip_room}) {
+        ck(cudaMemset(dout, 0, q.size() * 4));
+        if (!mg::attn_prompt_g11(a, rows, droom, rb, nullptr)) continue;
+        ck(cudaDeviceSynchronize());
+        const std::vector<float> g11 = down(dout, q.size());
+        double g_max = 0, g_sq = 0, g_ref = 0;
+        for (size_t idx = 0; idx < out.size(); ++idx) {
+            const double e = std::fabs((double) g11[idx] - (double) out[idx]);
+            g_max = std::max(g_max, e);
+            g_sq += e * e;
+            g_ref += (double) out[idx] * (double) out[idx];
+        }
+        const double g_rel = std::sqrt(g_sq / std::max(g_ref, 1e-300));
+        std::printf("  prompt_g11 pos0 %lld rows %d room %zu KiB: max diff %.3g, rel rms %.3g\n",
+                    (long long) pos0, rows, rb / 1024, g_max, g_rel);
+        check(g_rel < 2e-3 && g_max < 2e-2, rb == big_room ? "prompt_g11 NVFP4 single-strip" : "prompt_g11 NVFP4 multi-strip");
+    }
+    cudaFree(droom);
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 

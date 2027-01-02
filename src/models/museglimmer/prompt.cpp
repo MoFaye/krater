@@ -41,8 +41,6 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E);
-    const size_t idle_at = (c.at + 255) & ~(size_t) 255;
-    tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
     // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
@@ -82,6 +80,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    // tmp_, mlp_ and wb_, side by side, hold nothing during the FP16 path's attention (attn_prompt_g11's scratch room).
+    const size_t idle_at = (c.at + 255) & ~(size_t) 255;
+    tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     if (use_draft && (force_blas || !bf16_gemm_scaled_supported()))
         wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest); beside mlp_: attn_prompt_g11's room
     idle_ = (size_t) (c.at - idle_at);
