@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine.process import ProcessEngine
-from serve.prompt import PromptText, primed, tokens_known
+from serve.prompt import CTX_SLACK, PromptText, primed, tokens_known
 from serve.util.text import ByteTokenizer
 
 FAKE = r'''
@@ -79,6 +79,19 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual(raw, f"GENT 100 clip=1 {nbytes} plain={a}:{a + 7}\n".encode() + text.encode() + b"|")
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
+
+    def test_clip_bound_includes_multibyte_text_and_tail_without_tokenizing(self):
+        for text, nbytes in (("abc", 3), ("🌙", 4), ("ä" + "a" * 100, 102)):
+            with self.subTest(text=text):
+                prompt = PromptText(ByteTokenizer(), text, tail=text[-1], clip=True)
+                ctx = CTX_SLACK + nbytes + 400
+                self.assertFalse(prompt.may_clip(400, ctx))
+                self.assertTrue(prompt.may_clip(401, ctx))
+                self.assertTrue(prompt.may_clip(400, 0))
+                self.assertIsNone(prompt.n)
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>", clip=True)
+        prompt.set_counted(1, 400)
+        self.assertFalse(prompt.may_clip(400, CTX_SLACK + 401))
 
     def test_clip_cuts_the_cap_to_the_room_and_the_server_never_sends_ids(self):
         prompt = PromptText(ByteTokenizer(), "a b c", clip=True)
