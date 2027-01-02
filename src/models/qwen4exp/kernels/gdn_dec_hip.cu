@@ -26,6 +26,12 @@ static constexpr int kStateDim = 128;
 // Zero-initialized at module load; the last arriving CTA for each key head resets its entry to 0 before returning.
 __device__ unsigned g_gdn_key_done[64];
 
+static constexpr int kMaxGdnHv = 128;
+static constexpr int kMaxGdnT = 16;
+__device__ unsigned g_gdn_head_done[kMaxGdnHv];
+__device__ float g_gdn_oc[kMaxGdnHv * kMaxGdnT * kStateDim];
+__device__ float g_gdn_wsum[kMaxGdnHv][kMaxGdnT][4];
+
 __device__ __forceinline__ float sigmoid_of(float x) {
 #if defined(BASALT_HIP_GFX11)
     return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
@@ -301,7 +307,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     }
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
 __device__ __forceinline__ float gdn_readlane(float v, int lane) {
     return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(v), lane));
 }
@@ -310,26 +316,28 @@ template <int MAXT>
 struct GdnSmG11 {
     float qn[MAXT][kStateDim];
     float kn[MAXT][kStateDim];
-    float v[MAXT][kStateDim];
+    float v[MAXT][32];
     float g[MAXT];
     float b[MAXT];
     float part[2][MAXT][4];
-    float red_kv[MAXT][4][kStateDim];
-    float red_o[MAXT][4][kStateDim];
-    float wsum[MAXT][4];
+    float red_kv[2][4][32];
+    float red_o[MAXT][4][32];
     int is_last;
+    int is_last_out;
 };
 
+// Column-split multi-CTA recurrence: grid(h_v, 4), block(128).
+// Each CTA owns 32 state columns (col = blockIdx.y * 32 + lane) and all 128 rows across 4 waves.
 template <int MAXT, int NJ>
-__global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, int T) {
+__global__ __launch_bounds__(128, 2) void rec_fused_gfx11_kernel(DecRecArgs a, int T) {
     __shared__ GdnSmG11<MAXT> sm;
 
     const int head = (int) blockIdx.x;
-    const int tid = (int) threadIdx.x;
-    const int rank = tid >> 7;
-    const int rg = (tid >> 5) & 3;
-    const int lane = tid & 31;
-    const int col = (rank << 5) + lane;
+    const int rank = (int) blockIdx.y;   // 0..3 (4 x 32 columns = 128)
+    const int tid = (int) threadIdx.x;   // 0..127
+    const int rg = tid >> 5;             // 0..3 (4 x 32 state rows = 128)
+    const int lane = tid & 31;           // 0..31
+    const int col = (rank << 5) + lane;  // 0..127
     const int qh = head % a.h_k;
     const int vr = a.h_v / a.h_k;
     const int qk = kStateDim * a.h_k;
@@ -345,11 +353,18 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
     float* const base = state_rw + ((size_t) (rg * 32) * a.h_v + head) * kStateDim + col;
     float s[32];
 #pragma unroll
-    for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < 32; ++r) {
+#if defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+        s[r] = __builtin_nontemporal_load(&base[r * row_stride]);
+#else
+        s[r] = base[r * row_stride];
+#endif
+    }
 
-    const int warp_id = tid >> 5;
-    if (warp_id < T) {
-        const int t = warp_id;
+#pragma unroll
+    for (int i = 0; i < (MAXT + 3) / 4; ++i) {
+        const int t = rg + 4 * i;
+        if (t >= T) break;
         const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
         const uint4* wa = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd);
         const uint4* wb = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd);
@@ -388,7 +403,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
             const float al = sp * a.ssm_a[head];
             sm.g[t] = al;
             sm.b[t] = be;
-            if (!in_place) {
+            if (!in_place && rank == 0) {
                 if (a.gate != nullptr) a.gate[(size_t) t * a.h_v + head] = al;
                 if (a.beta != nullptr) a.beta[(size_t) t * a.h_v + head] = be;
             }
@@ -396,11 +411,10 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
     }
 
     float hq[3], hk[3], xq[MAXT], xk[MAXT];
-    int cq = 0, ck = 0;
-    if (rank == 0) {
-        const int d = tid;
-        cq = qh * kStateDim + d;
-        ck = qk + qh * kStateDim + d;
+    const int d = tid;
+    const int cq = qh * kStateDim + d;
+    const int ck = qk + qh * kStateDim + d;
+    {
         float wq[4], wk[4];
         const float4 wq4 = *reinterpret_cast<const float4*>(a.conv_w + cq * 4);
         const float4 wk4 = *reinterpret_cast<const float4*>(a.conv_w + ck * 4);
@@ -434,9 +448,9 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
                 sm.part[1][t][rg] = sk;
             }
         }
-    } else if (rank == 1) {
-        const int d = tid - kStateDim;
-        const int cv = 2 * qk + head * kStateDim + d;
+    }
+    if (rg == 0) {
+        const int cv = 2 * qk + head * kStateDim + col;
         float wv[4], hv[3], xv[MAXT];
         const float4 wv4 = *reinterpret_cast<const float4*>(a.conv_w + cv * 4);
         wv[0] = wv4.x; wv[1] = wv4.y; wv[2] = wv4.z; wv[3] = wv4.w;
@@ -448,7 +462,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
         for (int t = 0; t < MAXT; ++t) {
             if (t >= T) break;
             const float yvt = conv_silu_seq<MAXT>(hv, wv, xv, t);
-            sm.v[t][d] = yvt;
+            sm.v[t][lane] = yvt;
             if (!in_place && a.h != nullptr) a.h[(size_t) t * C + cv] = yvt;
         }
         if (in_place) {
@@ -461,15 +475,14 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
     __syncthreads();
 
     if (in_place && tid == 0) {
-        int last = 1;
-        if (vr > 1) {
-            last = (atomicAdd(&g_gdn_key_done[qh], 1u) == (unsigned) (vr - 1)) ? 1 : 0;
-            if (last) g_gdn_key_done[qh] = 0u;
-        }
+        const unsigned total_ctas = (unsigned) (vr * 4);
+        const unsigned prev =
+            __hip_atomic_fetch_add(&g_gdn_key_done[qh], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const int last = (prev == total_ctas - 1u) ? 1 : 0;
+        if (last) __hip_atomic_store(&g_gdn_key_done[qh], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         sm.is_last = last;
     }
-    if (rank == 0) {
-        const int d = tid;
+    {
 #pragma unroll
         for (int t = 0; t < MAXT; ++t) {
             if (t >= T) break;
@@ -479,7 +492,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
             const float ykn = sm.kn[t][d] * rsqrtf(ssk + a.eps);
             sm.qn[t][d] = yqn;
             sm.kn[t][d] = ykn;
-            if (!in_place && own_qk && a.h != nullptr) {
+            if (!in_place && own_qk && rank == 0 && a.h != nullptr) {
                 a.h[(size_t) t * C + cq] = yqn;
                 a.h[(size_t) t * C + ck] = ykn;
             }
@@ -488,7 +501,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
 
     __syncthreads();
 
-    if (in_place && sm.is_last && rank == 0) {
+    if (in_place && sm.is_last) {
         hist[cq * 3 + 0] = hq[1];
         hist[cq * 3 + 1] = hq[2];
         hist[cq * 3 + 2] = xq[0];
@@ -506,46 +519,70 @@ __global__ __launch_bounds__(512, 1) void rec_fused_gfx11_kernel(DecRecArgs a, i
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < 32; ++r) kv = fmaf(s[r], gdn_readlane(kl, r), kv);
-        sm.red_kv[t][rg][col] = kv;
+        sm.red_kv[t & 1][rg][lane] = kv;
         __syncthreads();
-        const float kv_all = sm.red_kv[t][0][col] + sm.red_kv[t][1][col] + sm.red_kv[t][2][col] + sm.red_kv[t][3][col];
-        const float delta = (sm.v[t][col] - g * kv_all) * be;
+        const float kv_all =
+            sm.red_kv[t & 1][0][lane] + sm.red_kv[t & 1][1][lane] + sm.red_kv[t & 1][2][lane] + sm.red_kv[t & 1][3][lane];
+        const float delta = (sm.v[t][lane] - g * kv_all) * be;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < 32; ++r) {
             s[r] = fmaf(g, s[r], gdn_readlane(kl, r) * delta);
             o = fmaf(s[r], gdn_readlane(ql, r), o);
         }
-        sm.red_o[t][rg][col] = o;
+        sm.red_o[t][rg][lane] = o;
     }
     __syncthreads();
-    float oc[2] = {0.0f, 0.0f};
-#pragma unroll
-    for (int i = 0; i < (MAXT + 3) / 4; ++i) {
-        const int t = rg + 4 * i;
-        if (t >= T) break;
-        oc[i] = (sm.red_o[t][0][col] + sm.red_o[t][1][col] + sm.red_o[t][2][col] + sm.red_o[t][3][col]) * inv_sqrt_d;
-        float sq = oc[i] * oc[i];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
-        if (lane == 0) sm.wsum[t][rank] = sq;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < (MAXT + 3) / 4; ++i) {
-        const int t = rg + 4 * i;
-        if (t >= T) break;
-        const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
-        const float scale = rsqrtf(ss / (float) kStateDim + a.eps);
-        const float zv = a.z[(size_t) t * value_dim + head * kStateDim + col];
-        const float act = (a.gate_act == GdnGate::Silu ? zv : 1.0f) * sigmoid_of(zv);
-        const float yv = oc[i] * scale * a.gamma[col] * act;
-        q8_1_store_fm(yv, reinterpret_cast<Q81Fm*>(a.yq), (size_t) t * (value_dim / 32) + head * 4 + rank, lane);
-    }
 
     if (in_place) {
 #pragma unroll
-        for (int r = 0; r < 32; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < 32; ++r) {
+#if defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+            __builtin_nontemporal_store(s[r], &base[r * row_stride]);
+#else
+            base[r * row_stride] = s[r];
+#endif
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < (MAXT + 3) / 4; ++i) {
+        const int t = rg + 4 * i;
+        if (t >= T) break;
+        const float oc =
+            (sm.red_o[t][0][lane] + sm.red_o[t][1][lane] + sm.red_o[t][2][lane] + sm.red_o[t][3][lane]) * inv_sqrt_d;
+        g_gdn_oc[((size_t) head * kMaxGdnT + t) * kStateDim + col] = oc;
+        float sq = oc * oc;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        if (lane == 0) g_gdn_wsum[head][t][rank] = sq;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned prev =
+            __hip_atomic_fetch_add(&g_gdn_head_done[head], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const int last = (prev == 3u) ? 1 : 0;
+        if (last) __hip_atomic_store(&g_gdn_head_done[head], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        sm.is_last_out = last;
+    }
+    __syncthreads();
+    if (sm.is_last_out) {
+        const int r_out = tid >> 5;
+        const int l_out = tid & 31;
+        const int c_out = tid;
+        const volatile float* voc = g_gdn_oc + (size_t) head * kMaxGdnT * kStateDim;
+        const volatile float* vws = &g_gdn_wsum[head][0][0];
+#pragma unroll 1
+        for (int t = 0; t < T; ++t) {
+            const float ss = vws[t * 4 + 0] + vws[t * 4 + 1] + vws[t * 4 + 2] + vws[t * 4 + 3];
+            const float scale = rsqrtf(ss / (float) kStateDim + a.eps);
+            const float oc = voc[(size_t) t * kStateDim + c_out];
+            const float zv = a.z[(size_t) t * value_dim + head * kStateDim + c_out];
+            const float act = (a.gate_act == GdnGate::Silu ? zv : 1.0f) * sigmoid_of(zv);
+            const float yv = oc * scale * a.gamma[c_out] * act;
+            q8_1_store_fm(yv, reinterpret_cast<Q81Fm*>(a.yq), (size_t) t * (value_dim / 32) + head * 4 + r_out, l_out);
+        }
     }
 }
 
@@ -554,7 +591,7 @@ bool gdn_g11_on() {
         int dev = 0;
         (void) hipGetDevice(&dev);
         hipDeviceProp_t prop{};
-        return (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.major == 11) ? 1 : 0;
+        return (hipGetDeviceProperties(&prop, dev) == hipSuccess && (prop.major == 11 || prop.major == 12)) ? 1 : 0;
     }();
     if (!is_g11) return false;
     const char* e = std::getenv("BASALT_GDN_DEC_G11");
@@ -564,15 +601,17 @@ bool gdn_g11_on() {
 
 template <int MAXT>
 void launch_nj(const DecRecArgs& a, int T, hipStream_t st) {
-    const dim3 grid((unsigned) a.h_v);
-    const dim3 block(512);
-#if defined(BASALT_HIP_GFX11)
-    if (gdn_g11_on() && (a.n_embd == 2048 || a.n_embd == 2560)) {
-        if (a.n_embd == 2048) rec_fused_gfx11_kernel<MAXT, 8><<<grid, block, 0, st>>>(a, T);
-        else rec_fused_gfx11_kernel<MAXT, 10><<<grid, block, 0, st>>>(a, T);
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
+    if (gdn_g11_on() && a.h_v <= kMaxGdnHv && (a.n_embd == 2048 || a.n_embd == 2560)) {
+        const dim3 grid_split((unsigned) a.h_v, 4u);
+        const dim3 block_split(128u);
+        if (a.n_embd == 2048) rec_fused_gfx11_kernel<MAXT, 8><<<grid_split, block_split, 0, st>>>(a, T);
+        else rec_fused_gfx11_kernel<MAXT, 10><<<grid_split, block_split, 0, st>>>(a, T);
         return;
     }
 #endif
+    const dim3 grid((unsigned) a.h_v);
+    const dim3 block(512);
     switch (a.n_embd) {
         case 2048: rec_fused_hip_kernel<MAXT, 8><<<grid, block, 0, st>>>(a, T); break;
         case 2560: rec_fused_hip_kernel<MAXT, 10><<<grid, block, 0, st>>>(a, T); break;
@@ -585,7 +624,7 @@ void launch_nj(const DecRecArgs& a, int T, hipStream_t st) {
 }  // namespace
 
 bool dec_gdn_rec_hip_supported(const DecRecArgs& a, int n_tok) {
-    if (n_tok < 1 || n_tok > 8) return false;
+    if (n_tok < 1 || n_tok > 16) return false;
     if (a.n_embd != 2048 && a.n_embd != 2560 && a.n_embd != 3584 && a.n_embd != 4096) return false;
     if (a.h_k <= 0 || a.h_k > 64 || a.h_v <= 0 || (a.h_v % a.h_k) != 0) return false;
     if (a.C != (2 * a.h_k + a.h_v) * kStateDim) return false;
@@ -598,7 +637,8 @@ void dec_gdn_rec_hip(const DecRecArgs& a, int n_tok, void* stream) {
     auto st = static_cast<hipStream_t>(stream);
     if (n_tok == 1) launch_nj<1>(a, 1, st);
     else if (n_tok <= 4) launch_nj<4>(a, n_tok, st);
-    else launch_nj<8>(a, n_tok, st);
+    else if (n_tok <= 8) launch_nj<8>(a, n_tok, st);
+    else launch_nj<16>(a, n_tok, st);
 }
 
 #endif

@@ -1088,7 +1088,7 @@ __global__ void __launch_bounds__(256, CH == 4 ? 4 : 3) dense_sk_wmma_gfx11_32_k
 
 // gfx12 int8 WMMA tile kernel for 2..8 tokens (16 rows/CTA, 8 warps/CTA, zero LDS activation staging, exact chain order).
 template <int T, int CH>
-__global__ void __launch_bounds__(256, 4) dense_sk_wmma_gfx12_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+__global__ void __launch_bounds__(256, (CH == 4 || T <= 10) ? 4 : 2) dense_sk_wmma_gfx12_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                                   const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                                   const uint8_t* __restrict__ x) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -1180,7 +1180,7 @@ __global__ void __launch_bounds__(256, 4) dense_sk_wmma_gfx12_kernel(const uint8
 
 // 32 rows/CTA variant: reuses X registers across two 16-row N tiles (exact same chain order).
 template <int T, int CH>
-__global__ void __launch_bounds__(256, (CH == 4 || T <= 4) ? 4 : 3) dense_sk_wmma_gfx12_32_kernel(
+__global__ void __launch_bounds__(256, (CH == 4 || T <= 4) ? 4 : (T <= 8 ? 3 : 2)) dense_sk_wmma_gfx12_32_kernel(
     const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
     const uint8_t* __restrict__ x) {
@@ -1373,10 +1373,54 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 
+#if defined(BASALT_BACKEND_HIP)
+template <int T, int CH>
+void launch_sk_gfx12_t(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    if ((CH == 4 || T <= 10) && n0 % 32 == 0 && n1 % 32 == 0) {
+        launch_pdl(dense_sk_wmma_gfx12_32_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / 32), 1u),
+                   dim3(256u), (size_t) 0, s,
+                   (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+        return;
+    }
+    launch_pdl(dense_sk_wmma_gfx12_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / 16), 1u),
+               dim3(256u), (size_t) 0, s,
+               (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+}
+#endif
+
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
+#if defined(BASALT_BACKEND_HIP)
+    // On RDNA4 (gfx12), native 16x16x16 INT8 WMMA already computes up to 16 token columns in one pass
+    // with zero LDS weight staging and zero PTX-emulated mma_s8 shuffles.
+    if constexpr (CH == 4 || CH == 8) {
+        if (ncols >= 9 && ncols <= 16 && n0 % 16 == 0 && n1 % 16 == 0) {
+            static int arch_major[64] = {};
+            int dev = 0;
+            (void) cudaGetDevice(&dev);
+            if (dev >= 0 && dev < 64) {
+                if (arch_major[dev] == 0) {
+                    cudaDeviceProp prop{};
+                    arch_major[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.major : -1;
+                }
+                if (arch_major[dev] == 12) {
+                    switch (ncols) {
+                        case 9:  launch_sk_gfx12_t<9,  CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 10: launch_sk_gfx12_t<10, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 11: launch_sk_gfx12_t<11, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 12: launch_sk_gfx12_t<12, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 13: launch_sk_gfx12_t<13, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 14: launch_sk_gfx12_t<14, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        case 15: launch_sk_gfx12_t<15, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                        default: launch_sk_gfx12_t<16, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;

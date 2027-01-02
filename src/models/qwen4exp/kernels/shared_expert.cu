@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 }
 
 bool hip_i8row_swiglu_down_scale_ok(const NativeSharedWeights& nw, int n_ff, int n_tok) {
-    if (nw.down_type != kNativeI8Row || n_tok < 1 || n_tok > 8 || n_ff <= 0 || n_ff % 32 != 0 || n_ff > 8192)
+    if (nw.down_type != kNativeI8Row || n_tok < 1 || n_tok > 16 || n_ff <= 0 || n_ff % 32 != 0 || n_ff > 8192)
         return false;
     if (((uintptr_t) nw.down_data & 15u) != 0) return false;
     return (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block) <= 48 * 1024;
@@ -430,7 +430,7 @@ void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const flo
     const auto* scales = reinterpret_cast<const float*>(w + (size_t) n_embd * n_ff);
     const dim3 grid(unsigned((n_embd + 3) / 4));
     const size_t smem = (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block);
-    if (n_tok >= 2 && n_tok <= 8 && smem <= sizeof(g_hip_shexp_h)) {
+    if (n_tok >= 2 && n_tok <= 16 && smem <= sizeof(g_hip_shexp_h)) {
         const dim3 qgrid(unsigned((n_tok * (n_ff / 32) + 3) / 4));
         switch (n_tok) {
         case 2:
@@ -461,6 +461,38 @@ void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const flo
             launch_pdl(hip_swiglu_q8_kernel<8>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
             launch_pdl(hip_i8row_down_q8_scale_kernel<8>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
             return;
+        case 9:
+            launch_pdl(hip_swiglu_q8_kernel<9>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<9>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 10:
+            launch_pdl(hip_swiglu_q8_kernel<10>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<10>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 11:
+            launch_pdl(hip_swiglu_q8_kernel<11>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<11>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 12:
+            launch_pdl(hip_swiglu_q8_kernel<12>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<12>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 13:
+            launch_pdl(hip_swiglu_q8_kernel<13>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<13>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 14:
+            launch_pdl(hip_swiglu_q8_kernel<14>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<14>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 15:
+            launch_pdl(hip_swiglu_q8_kernel<15>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<15>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
+        case 16:
+            launch_pdl(hip_swiglu_q8_kernel<16>, qgrid, dim3(128), 0, cs, gate, up, n_ff);
+            launch_pdl(hip_i8row_down_q8_scale_kernel<16>, grid, dim3(128), 0, cs, w, scales, g, out, n_ff, n_embd);
+            return;
         default: break;
         }
     }
@@ -472,7 +504,15 @@ void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const flo
     case 5: launch_pdl(hip_i8row_swiglu_down_scale_kernel<5>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
     case 6: launch_pdl(hip_i8row_swiglu_down_scale_kernel<6>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
     case 7: launch_pdl(hip_i8row_swiglu_down_scale_kernel<7>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
-    default: launch_pdl(hip_i8row_swiglu_down_scale_kernel<8>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 8: launch_pdl(hip_i8row_swiglu_down_scale_kernel<8>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 9: launch_pdl(hip_i8row_swiglu_down_scale_kernel<9>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 10: launch_pdl(hip_i8row_swiglu_down_scale_kernel<10>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 11: launch_pdl(hip_i8row_swiglu_down_scale_kernel<11>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 12: launch_pdl(hip_i8row_swiglu_down_scale_kernel<12>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 13: launch_pdl(hip_i8row_swiglu_down_scale_kernel<13>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 14: launch_pdl(hip_i8row_swiglu_down_scale_kernel<14>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 15: launch_pdl(hip_i8row_swiglu_down_scale_kernel<15>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    default: launch_pdl(hip_i8row_swiglu_down_scale_kernel<16>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
     }
 }
 

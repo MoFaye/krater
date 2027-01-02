@@ -3255,7 +3255,7 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         maj = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.major : -1;
         hip_major[dev].store(maj, std::memory_order_relaxed);
     }
-    const int gemv_max_cols = (maj == 12) ? 8 : 3;
+    const int gemv_max_cols = (maj == 12) ? 16 : 3;
     const bool use_gfx11_small = (maj == 11 && ncols > 3 && ncols <= 8);
     if (n_in % 32 != 0 || (ncols > gemv_max_cols && n_in % 256 != 0))
         throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
@@ -3297,7 +3297,15 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         case 5: launch_pdl(native_q8p_chain_gemv_kernel<5>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         case 6: launch_pdl(native_q8p_chain_gemv_kernel<6>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         case 7: launch_pdl(native_q8p_chain_gemv_kernel<7>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 8: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 9: launch_pdl(native_q8p_chain_gemv_kernel<9>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 10: launch_pdl(native_q8p_chain_gemv_kernel<10>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 11: launch_pdl(native_q8p_chain_gemv_kernel<11>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 12: launch_pdl(native_q8p_chain_gemv_kernel<12>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 13: launch_pdl(native_q8p_chain_gemv_kernel<13>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 14: launch_pdl(native_q8p_chain_gemv_kernel<14>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 15: launch_pdl(native_q8p_chain_gemv_kernel<15>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<16>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
 #else
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
 #endif
@@ -3359,7 +3367,7 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_pointer(x_q8_1);
     validate_stream(stream);
 #if defined(BASALT_BACKEND_HIP)
-    constexpr int kI8GemvMaxCols = 8;
+    constexpr int kI8GemvMaxCols = 16;
     if (ncols > kI8GemvMaxCols) {
 #else
     constexpr int kI8GemvMaxCols = 3;
@@ -3394,7 +3402,15 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     case 5: launch_pdl(native_i8row_gemv_kernel<5>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
     case 6: launch_pdl(native_i8row_gemv_kernel<6>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
     case 7: launch_pdl(native_i8row_gemv_kernel<7>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
-    default: launch_pdl(native_i8row_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 8: launch_pdl(native_i8row_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 9: launch_pdl(native_i8row_gemv_kernel<9>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 10: launch_pdl(native_i8row_gemv_kernel<10>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 11: launch_pdl(native_i8row_gemv_kernel<11>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 12: launch_pdl(native_i8row_gemv_kernel<12>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 13: launch_pdl(native_i8row_gemv_kernel<13>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 14: launch_pdl(native_i8row_gemv_kernel<14>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 15: launch_pdl(native_i8row_gemv_kernel<15>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    default: launch_pdl(native_i8row_gemv_kernel<16>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
 #else
     default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
 #endif
@@ -3404,7 +3420,7 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
 
 bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights) {
 #if defined(BASALT_BACKEND_HIP)
-    if (ncols < 1 || ncols > 8 || n_in <= 0 || n_in % 32 != 0 || n_in > 8192 || ((uintptr_t) weights & 15) != 0) return false;
+    if (ncols < 1 || ncols > 16 || n_in <= 0 || n_in % 32 != 0 || n_in > 8192 || ((uintptr_t) weights & 15) != 0) return false;
     return std::size_t(ncols) * (std::size_t(n_in) / 32) * sizeof(Q81Block) <= 48 * 1024;
 #else
     return ncols >= 1 && ncols <= 3 && n_in % 512 == 0 && n_in <= 8192 && ((uintptr_t) weights & 15) == 0;
@@ -3439,7 +3455,15 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     case 5: launch_pdl(native_i8row_gemv_kernel<5, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
     case 6: launch_pdl(native_i8row_gemv_kernel<6, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
     case 7: launch_pdl(native_i8row_gemv_kernel<7, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
-    default: launch_pdl(native_i8row_gemv_kernel<8, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 8: launch_pdl(native_i8row_gemv_kernel<8, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 9: launch_pdl(native_i8row_gemv_kernel<9, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 10: launch_pdl(native_i8row_gemv_kernel<10, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 11: launch_pdl(native_i8row_gemv_kernel<11, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 12: launch_pdl(native_i8row_gemv_kernel<12, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 13: launch_pdl(native_i8row_gemv_kernel<13, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 14: launch_pdl(native_i8row_gemv_kernel<14, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 15: launch_pdl(native_i8row_gemv_kernel<15, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    default: launch_pdl(native_i8row_gemv_kernel<16, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
 #else
     default: launch_pdl(native_i8row_gemv_kernel<3, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
 #endif
@@ -3457,7 +3481,7 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
 #if defined(BASALT_BACKEND_HIP)
-    if (ncols <= 8 && ((uintptr_t) weights & 15) == 0) {
+    if (ncols <= 16 && ((uintptr_t) weights & 15) == 0) {
 #else
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
 #endif

@@ -444,6 +444,39 @@ void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows,
     }
 }
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+template <int NC>
+void launch_rows_direct(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, cudaStream_t s) {
+    int screen = 0, grid = 0, arch_flag = 0;
+    grids<NC>(screen, grid, arch_flag);
+    launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld,
+               (const int32_t*) nullptr, 0, (const int*) nullptr, (const VScratch*) nullptr);
+}
+
+bool launch_rows_wide_gfx12(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, int ncols,
+                            cudaStream_t s) {
+    static int is_g12 = -1;
+    if (is_g12 < 0) {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        is_g12 = (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                  std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) ? 1 : 0;
+    }
+    if (!is_g12 || ncols < 9 || ncols > 16) return false;
+    switch (ncols) {
+        case 9:  launch_rows_direct<9>(w, sw, x, y, n_rows, ld, s); return true;
+        case 10: launch_rows_direct<10>(w, sw, x, y, n_rows, ld, s); return true;
+        case 11: launch_rows_direct<11>(w, sw, x, y, n_rows, ld, s); return true;
+        case 12: launch_rows_direct<12>(w, sw, x, y, n_rows, ld, s); return true;
+        case 13: launch_rows_direct<13>(w, sw, x, y, n_rows, ld, s); return true;
+        case 14: launch_rows_direct<14>(w, sw, x, y, n_rows, ld, s); return true;
+        case 15: launch_rows_direct<15>(w, sw, x, y, n_rows, ld, s); return true;
+        case 16: launch_rows_direct<16>(w, sw, x, y, n_rows, ld, s); return true;
+        default: return false;
+    }
+}
+#endif
+
 // one block of NT threads per WPB rows, a warp a row: the row read whole, then written back as planes
 __global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* __restrict__ w, int64_t n) {
     const int lane = threadIdx.x & 31;
@@ -505,6 +538,11 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     if (ncols <= kCols)
         launch_cols((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, nullptr, ncols, nullptr, nullptr,
                     (cudaStream_t) stream);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    else if (launch_rows_wide_gfx12((const uint8_t*) planes, row_scales(planes, n_out), x, y, n_out, n_out, ncols,
+                                    (cudaStream_t) stream))
+        ;
+#endif
     else {   // a wider window on the int8 tensor cores: prefill/i8_gemm's product, its stages decoded from the planes
         const basalt::prefill::i8::Segment seg{planes, n_out, y, n_out, nullptr, true};
         basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
@@ -537,7 +575,7 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
         hipDeviceProp_t prop{};
         if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
             gfx11_cache = (prop.gcnArchName[0] == 'g' && prop.gcnArchName[1] == 'f' && prop.gcnArchName[2] == 'x' &&
-                           prop.gcnArchName[3] == '1' && prop.gcnArchName[4] == '1') ? 1 : 0;
+                           prop.gcnArchName[3] == '1' && (prop.gcnArchName[4] == '1' || prop.gcnArchName[4] == '2')) ? 1 : 0;
         } else {
             gfx11_cache = 0;
         }

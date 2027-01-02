@@ -340,18 +340,22 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // eliminating the separate native_quantize_q8_1 launch inside shared_expert_multi.
 #if defined(BASALT_BACKEND_HIP)
     const bool ffn_hc_q8 = dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense();
-    // up to 8 rows: the read writes the q8_1 rows that both the shared expert and the grouped experts take (nat_xq_)
+    // up to 16 rows: the read writes the q8_1 rows that both the shared expert and the grouped experts take (nat_xq_);
+    // win_sh (gfx11 8-row window) additionally requires n <= 8 (ffn_hc_q8_n).
     const auto& el_q8 = basalt::kernels::cpu::expert_layout();
-    const bool ffn_hc_q8_n = ffn_hc_q8 && !dm && n <= 8 && v_.nat_xq_ != nullptr && v_.tile_type(l) == 0 && N % 32 == 0 &&
-                             el_q8.native && el_q8.fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
+    const bool ffn_hc_nat_q8 = ffn_hc_q8 && !dm && n >= 1 && n <= 16 && v_.nat_xq_ != nullptr && v_.tile_type(l) == 0 &&
+                               (N % 32 == 0) && el_q8.native &&
+                               el_q8.fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32;
+    [[maybe_unused]] const bool ffn_hc_q8_n = ffn_hc_nat_q8 && n <= 8;
 #else
-    constexpr bool ffn_hc_q8 = false, ffn_hc_q8_n = false;
+    constexpr bool ffn_hc_q8 = false, ffn_hc_nat_q8 = false;
+    [[maybe_unused]] constexpr bool ffn_hc_q8_n = false;
 #endif
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
-            if (ffn_hc_q8) h.xq = ffn_hc_q8_n ? v_.nat_xq_ : v_.xq_;
+            if (ffn_hc_q8) h.xq = ffn_hc_nat_q8 ? v_.nat_xq_ : v_.xq_;
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
@@ -401,7 +405,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
-    bool nat_q8_done = ffn_hc_q8_n;
+    bool nat_q8_done = ffn_hc_nat_q8;
     if (routed) {
     } else if (router_multi) {
         try {
@@ -553,7 +557,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-        if (ffn_hc_q8_n || (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row)) {
+        if (ffn_hc_nat_q8 || (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row)) {
             nsw.q8_1 = v_.nat_xq_;   // the routed experts read these rows after the shared expert
             nsw.x_q8_ready = true;
             nsw.hidden_q8 = v_.xq_;

@@ -966,6 +966,7 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
                                 const std::uint8_t* __restrict__ up_codes,
                                 const std::uint16_t* __restrict__ up_scales,
                                 float* __restrict__ mixed_out,
+                                HipQ81Block* __restrict__ xq_out,
                                 int T) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
@@ -1049,8 +1050,44 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
         const float sum = s_g[ti][0][dd] + s_g[ti][1][dd] + s_g[ti][2][dd] + s_g[ti][3][dd];
         mixed_out[(std::size_t) (t0 + ti) * kHipWidth + d0 + dd] = 0.25f * sum;
     }
+    if constexpr (NT >= 1 && NT <= 16) {
+        if (xq_out != nullptr) {
+            __shared__ int s_q8_last;
+            __threadfence();
+            __syncthreads();
+            const int qb = (int) blockIdx.x >> 1;
+            if (tid == 0) {
+                const unsigned prev =
+                    __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                s_q8_last = (prev == 1u) ? 1 : 0;
+                if (prev == 1u) {
+                    __hip_atomic_store(&g_hip_q8_cnt[qb], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (s_q8_last) {
+                const int lane_q = tid & 31;
+                for (int ti = warp; ti < nt; ti += 8) {
+                    const volatile float* vm = mixed_out + (std::size_t) (t0 + ti) * kHipWidth;
+                    const float xi = vm[qb * 32 + lane_q];
+                    float amax = fabsf(xi);
+                    float sum = xi;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    }
+                    const float d = q8_1_finite(amax / 127.0f);
+                    const std::int8_t q = q8_1_quant(xi, d, amax);
+                    HipQ81Block* dst = xq_out + (std::size_t) (t0 + ti) * (kHipWidth / 32) + qb;
+                    dst->qs[lane_q] = q;
+                    if (lane_q == 0) dst->ds = q8_1_ds(d, sum);
+                }
+            }
+        }
+    }
 #else
-    (void) xn; (void) lo_part; (void) down_scales; (void) up_codes; (void) up_scales; (void) mixed_out; (void) T;
+    (void) xn; (void) lo_part; (void) down_scales; (void) up_codes; (void) up_scales; (void) mixed_out; (void) xq_out; (void) T;
 #endif
 }
 
@@ -1309,8 +1346,9 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
             (unsigned) ((kHipRank / 16) * kHipDownKSplit + (a.w_inject != nullptr ? kHipStreams : 0));
         hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
             sc.xn, down.codes, a.w_inject, sc.lo_part, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
+        HipQ81Block* xq_ptr = (NT >= 1 && NT <= 16 && n_tiles == 1) ? reinterpret_cast<HipQ81Block*>(a.xq) : nullptr;
         hip_hc_up_mix_wmma_gfx12_kernel<NT><<<dim3((unsigned) (kHipWidth / 16), (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
-            sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, a.T);
+            sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, xq_ptr, a.T);
         return;
     }
     // On gfx11, the SIMT fast kernels avoid 16x16x16 WMMA zero-column waste and
@@ -1374,22 +1412,38 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     in.mode = !a.apply ? 0 : (a.c_parts != nullptr ? 2 : 1);
 
     (void) cudaGetLastError();
-    const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
+    const bool g12_single_wide = sc.is_gfx12 && a.T >= 9 && a.T <= 16;
+    const int n_tiles = g12_single_wide ? 1 : (a.T + kHipTileT - 1) / kHipTileT;
     // Keep the three phases ordered by the stream even at T=1. A normal HIP launch cannot
     // guarantee that every block needed by a grid-wide spin barrier will run concurrently.
     hip_hc_combine_norm_kernel<<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
-    switch (a.T) {
-        case 1: launch_hip_down_up<1>(sc, down, up, a, n_tiles, stream); break;
-        case 2: launch_hip_down_up<2>(sc, down, up, a, n_tiles, stream); break;
-        case 3: launch_hip_down_up<3>(sc, down, up, a, n_tiles, stream); break;
-        case 4: launch_hip_down_up<4>(sc, down, up, a, n_tiles, stream); break;
-        case 5: launch_hip_down_up<5>(sc, down, up, a, n_tiles, stream); break;
-        case 6: launch_hip_down_up<6>(sc, down, up, a, n_tiles, stream); break;
-        case 7: launch_hip_down_up<7>(sc, down, up, a, n_tiles, stream); break;
-        case 8: launch_hip_down_up<8>(sc, down, up, a, n_tiles, stream); break;
-        default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
+    if (g12_single_wide) {
+        switch (a.T) {
+            case 9:  launch_hip_down_up<9>(sc, down, up, a, 1, stream); break;
+            case 10: launch_hip_down_up<10>(sc, down, up, a, 1, stream); break;
+            case 11: launch_hip_down_up<11>(sc, down, up, a, 1, stream); break;
+            case 12: launch_hip_down_up<12>(sc, down, up, a, 1, stream); break;
+            case 13: launch_hip_down_up<13>(sc, down, up, a, 1, stream); break;
+            case 14: launch_hip_down_up<14>(sc, down, up, a, 1, stream); break;
+            case 15: launch_hip_down_up<15>(sc, down, up, a, 1, stream); break;
+            case 16: launch_hip_down_up<16>(sc, down, up, a, 1, stream); break;
+        }
+    } else {
+        switch (a.T) {
+            case 1: launch_hip_down_up<1>(sc, down, up, a, n_tiles, stream); break;
+            case 2: launch_hip_down_up<2>(sc, down, up, a, n_tiles, stream); break;
+            case 3: launch_hip_down_up<3>(sc, down, up, a, n_tiles, stream); break;
+            case 4: launch_hip_down_up<4>(sc, down, up, a, n_tiles, stream); break;
+            case 5: launch_hip_down_up<5>(sc, down, up, a, n_tiles, stream); break;
+            case 6: launch_hip_down_up<6>(sc, down, up, a, n_tiles, stream); break;
+            case 7: launch_hip_down_up<7>(sc, down, up, a, n_tiles, stream); break;
+            case 8: launch_hip_down_up<8>(sc, down, up, a, n_tiles, stream); break;
+            default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
+        }
     }
-    if (a.xq != nullptr && (sc.is_gfx12 || a.T < 1 || a.T > 8)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr && !(a.T >= 1 && a.T <= (sc.is_gfx12 ? 16 : 8))) {
+        native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -232,7 +232,7 @@ inline int qsa_g11_on() {
         int dev = 0;
         (void) cudaGetDevice(&dev);
         cudaDeviceProp prop{};
-        return (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 11) ? 1 : 0;
+        return (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? 1 : 0;
     }();
     if (!is_g11) return 0;
     const char* e = std::getenv("BASALT_QSA_DEC_G11");
