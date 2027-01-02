@@ -76,11 +76,9 @@ struct Cfg {
     static constexpr bool kAliasSx = (KK > 16 && NS > 1);
     static constexpr bool kTightAlias = (HD == 512 && KK > 16 && NS > 1);
     static constexpr int kLd = kTightAlias ? HD : HD + 8;       // a tile row in halves (16B aligned)
-#if defined(BASALT_HIP_GFX103)
-    static constexpr int kVLd = kTightAlias ? KK : KK + 8;      // 16B aligned for ds_read_b128
-#else
+    // Keep kVLd identical across host and device passes so Cfg::smem() matches the device LDS layout
+    // (device-only macros like BASALT_HIP_GFX103 are undefined on the host pass).
     static constexpr int kVLd = kTightAlias ? KK : (HD == 512 && KK == 16 ? 20 : KK + 8);
-#endif
     static constexpr int kSLd = kTightAlias ? KK : KK + 4;      // a row of exchanged scores in floats
     // DIRECT: two stages of fp16 key and value tiles; else two stages of raw rows and one of converted tiles (and, `lo`,
     // the derived keys' second fp16 term)
