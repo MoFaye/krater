@@ -18,6 +18,7 @@
 #include <cmath>
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"

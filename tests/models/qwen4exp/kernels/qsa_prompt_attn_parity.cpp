@@ -23,6 +23,7 @@
 // input so the kernels produce NaN on purpose: the case must FAIL, where the max() comparisons alone would pass
 // it (both sides NaN, every difference NaN, memcmp sees identical bits).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// Append --fp16 for the two gfx1100 head counts.
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -456,6 +457,27 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
+    if (argc > 4 && std::strcmp(argv[4], "--fp16") == 0) {
+#if defined(BASALT_BACKEND_HIP)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaGetDeviceProperties(&prop, dev), "properties");
+        if (std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0) return 77;
+        namespace q4 = basalt::models::qwen4exp;
+        for (int shape : {q4::kFlashShape, q4::kA3bShape}) {
+            q4::active_shape_index_ref() = shape;
+            auto s = k::qsa_real_shapes();
+            s.n_head = shape == q4::kFlashShape ? q4::kFlash.heads : q4::kA3b.heads;
+            std::printf("FP16 with %lld heads\n", (long long) s.n_head);
+            fails += run(0, 17, 17, reps, false, s);   // every tail length, including one full tile
+            fails += run(0, ctx, nq, reps, false, s);
+        }
+        return fails;
+#else
+        return 77;
+#endif
+    }
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)

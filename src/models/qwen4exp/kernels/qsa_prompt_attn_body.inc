@@ -1444,6 +1444,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 }
 
+#if defined(BASALT_BACKEND_HIP)
+#include "qsa_prompt_fp16_gfx1100.inc"
+#endif
+
 template <int KIND, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf, uint16_t* o16) {
@@ -1453,6 +1457,29 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3<KIND>);
     if (dev < 0 || dev >= 64) return false;
+#if defined(BASALT_BACKEND_HIP)
+    if constexpr (KIND == KV3_FP16) {
+        static std::atomic<int> arch[64]{};   // 0 unknown, 1 gfx1100, -1 other
+        int native = arch[dev].load(std::memory_order_relaxed);
+        if (!native) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
+            native = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 ? 1 : -1;
+            arch[dev].store(native, std::memory_order_relaxed);
+        }
+        if (native > 0) {
+            if ((reinterpret_cast<uintptr_t>(pools.v_pool) & 15) != 0 || s.page_size <= 0) return false;
+            prompt_fp16_gfx1100_kernel<GATE><<<dim3((unsigned) n_q, (unsigned) s.n_head_kv), 32, 0, st>>>(
+                q, pools, ids, steps, (int) cap, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "prompt_fp16_gfx1100: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return true;
+        }
+    }
+#endif
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_attn_warp_kernel<KIND, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {

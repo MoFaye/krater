@@ -3767,6 +3767,8 @@ if(BUILD_TESTING)
     target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
     basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
     set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    basalt_gpu_test(NAME qsa_prompt_fp16_parity COMMAND qsa_prompt_attn_parity 8192 257 3 --fp16)
+    set_tests_properties(qsa_prompt_fp16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})

@@ -16,6 +16,8 @@
 //   * int8 and fp16 KV: one FP16 MMA with FP32 accumulation (q and p rounded to FP16; int8's V scale folded into the
 //     FP16 B operand, fp16 K and V used as stored). Each warp owns whole 16-cell tiles with its own online softmax and
 //     the four are merged once at the end, so there are no block syncs in the cell loop.
+//   * gfx1100 FP16 KV: a single wave handles each (query, KV head) with a 16-cell online softmax.
+//     K feeds WMMA directly and V transposes through 8 KiB of LDS. The 16-head union path still takes priority.
 // Not bitwise equal to `qsa_decode_attn_batch`; `qsa_prompt_attn_parity` bounds the difference and the prompt
 // quality gate (needles, teacher-forced top-1) checks it end to end. Q4_0 KV (mode 4): each block's codes enter
 // exactly as int8 and its scale (one per 32 values) in FP32, as int8 KV's do (PROMPT_ATTN_Q4=0: the old kernel).
@@ -28,7 +30,8 @@
 namespace basalt::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// geometry does not match the active shape (16 or 24 heads over 2 KV heads, head dimension 256)
+/// or the kernel cannot use the pools. The caller then uses the decode kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
