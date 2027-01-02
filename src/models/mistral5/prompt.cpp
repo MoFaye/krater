@@ -177,6 +177,13 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
 
+uint64_t PromptPath::layout_savings(int rows) const {
+    const Geometry& g = m_.geo();
+    const uint64_t budget = prompt_work_bytes(g, rows, m_.context(), false) + input_bytes(g, rows, false);
+    const uint64_t used = prompt_work_bytes(g, rows, m_.context(), true) + input_bytes(g, rows, true);
+    return budget > used ? budget - used : 0;
+}
+
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
@@ -347,10 +354,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         const auto pass_of = [&](int width) {
-            const uint64_t need = tier->free_floor() + work_bytes(width) + kMargin + 2 * (uint64_t) most * slot;
-            const uint64_t spare = free_b > need ? free_b - need : 0;
-            return (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (width * pass_row_bytes(g)),
-                                             (uint64_t) ((rows + width - 1) / width)});
+            // The buffers take their products' shared layout, layout_savings() less than the budget the start's placement
+            // keeps: the other chunks' streams fit beside what the buffers take.
+            const uint64_t held = tier->free_floor() + work_bytes(width) - layout_savings(width) + kMargin + 2 * (uint64_t) most * slot;
+            return room_chunks(free_b, held, width * pass_row_bytes(g), (rows + width - 1) / width, kMaxPass);
         };
         pass = pass_of(rows_);
         // The widest chunks can leave no room for a second one a pass. Half as wide, more of the read shares a pass, and

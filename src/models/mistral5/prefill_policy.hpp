@@ -42,6 +42,14 @@ inline int chunk_from_rows(uint64_t off_card_bytes, double gbps, const core::pol
     return kMost;
 }
 
+// The chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes above `held`, at most
+// `chunks` (those the rows take) and `most`.
+constexpr int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
+    const uint64_t spare = free > held ? free - held : 0;
+    return (int) std::min<uint64_t>({(uint64_t) std::max(1, most), 1 + spare / std::max<uint64_t>(stream, 1),
+                                     (uint64_t) std::max(1, chunks)});
+}
+
 // How many times a read of `rows` copies in the experts off the card: once a pass of `pass` chunks of `width` rows.
 constexpr int read_sweeps(int rows, int width, int pass) {
     const int chunks = (rows + width - 1) / width;
