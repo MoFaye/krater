@@ -4,6 +4,7 @@
 // a checksum of all outputs, so two builds compare by it.
 //
 //     build/hc_fp8_mix_parity
+//     build/hc_fp8_mix_parity --graph   compare one-token graph replay with eager execution
 //     build/hc_fp8_mix_parity bench     times a read by window width, over 80 copies in turn so that none is in the L2
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
@@ -43,6 +44,7 @@ struct Out {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool graph_test = argc == 2 && std::strcmp(argv[1], "--graph") == 0;
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
@@ -125,7 +127,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    auto run = [&](int T, int mode, bool inject) {
+    auto run = [&](int T, int mode, bool inject, bool replay = false) {
         K::HcFusedArgs a;
         a.T = T;
         a.n_embd = H;
@@ -147,7 +149,30 @@ int main(int argc, char** argv) {
         cudaMemset(d_Ro, 0, (size_t) TM * KT * 4);
         cudaMemset(d_mixed, 0, (size_t) TM * H * 4);
         cudaMemset(d_io, 0, (size_t) TM * S * 4);
-        if (!K::hc_fp8_mix_read(a, nullptr)) {
+        if (replay) {
+            // A decode graph repeats the same one-token read across layers. Each read must
+            // finish without assuming that all its workgroups can be resident together.
+            auto check = [](cudaError_t e) {
+                if (e == cudaSuccess) return;
+                std::printf("hc_fp8_mix_parity: graph replay: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            };
+            check(cudaDeviceSynchronize());   // finish clearing the outputs on the default stream
+            cudaStream_t stream;
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int i = 0; i < 80; ++i)
+                if (!K::hc_fp8_mix_read(a, stream)) std::exit(1);
+            check(cudaStreamEndCapture(stream, &graph));
+            check(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+            for (int i = 0; i < 1024; ++i) check(cudaGraphLaunch(exec, stream));
+            check(cudaStreamSynchronize(stream));
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(graph));
+            check(cudaStreamDestroy(stream));
+        } else if (!K::hc_fp8_mix_read(a, nullptr)) {
             std::printf("hc_fp8_mix_parity: no copy\n");
             std::exit(1);
         }
@@ -169,6 +194,17 @@ int main(int argc, char** argv) {
             sum = (sum ^ u) * 1099511628211ull;
         }
     };
+    if (graph_test) {
+        const Out eager = run(1, 2, true), replay = run(1, 2, true, true);
+        if (std::memcmp(eager.r.data(), replay.r.data(), KT * sizeof(float)) ||
+            std::memcmp(eager.mixed.data(), replay.mixed.data(), H * sizeof(float)) ||
+            std::memcmp(eager.inj.data(), replay.inj.data(), S * sizeof(float))) {
+            std::printf("hc_fp8_mix_parity: one-token graph differs from eager execution\n");
+            return 1;
+        }
+        std::printf("hc_fp8_mix_parity: one-token graph matches eager execution\n");
+        return 0;
+    }
     int bad = 0;
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
