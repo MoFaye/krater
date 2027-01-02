@@ -1,5 +1,6 @@
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/fp8_gfx11.cuh"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/prefill/i8_gemm.hpp"

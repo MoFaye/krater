@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
+#include "basalt/kernels/fp8_gfx11.cuh"
 #include "basalt/kernels/silu.cuh"
 
 #include <cmath>
@@ -54,8 +55,8 @@ __device__ __forceinline__ std::uint32_t fp8_pack_quad(float4 v, float inv) {
     std::uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(a0, a1, 0u, false);
     return __builtin_amdgcn_cvt_pk_fp8_f32(a2, a3, packed, true);
 #else
-    const std::uint16_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const std::uint16_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t lo = gfx11::pack_e4m3(make_float2(v.x * inv, v.y * inv));
+    const std::uint16_t hi = gfx11::pack_e4m3(make_float2(v.z * inv, v.w * inv));
     return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
 #endif
 }
@@ -112,7 +113,7 @@ __global__ __launch_bounds__(Threads) void fp8_a8_quantize_hip_kernel(const In* 
         auto* output_pairs = reinterpret_cast<std::uint16_t*>(codes + static_cast<std::int64_t>(token) * k);
         for (int pair = tid; pair < pairs_per_token; pair += Threads) {
             const float2 v = fp8_load_pair(input, base + pair);
-            output_pairs[pair] = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inverse, v.y * inverse), __NV_SATFINITE, __NV_E4M3);
+            output_pairs[pair] = gfx11::pack_e4m3(make_float2(v.x * inverse, v.y * inverse));
         }
     }
     if (tid == 0) scales[token] = scale;
@@ -205,6 +206,9 @@ __device__ __forceinline__ uint16_t fp8_e4m3_to_f16_bits(uint8_t b) {
     return static_cast<uint16_t>(s | (((tbl >> ((em & 3u) << 3)) & 0xFFu) << 8));
 }
 __device__ __forceinline__ void fp8_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
+#if defined(BASALT_HIP_GFX11)
+    gfx11::unpack_e4m3(v, dst);
+#else
     const uint32_t w[4] = {v.x, v.y, v.z, v.w};
     uint32_t out[8];
 #pragma unroll
@@ -219,6 +223,7 @@ __device__ __forceinline__ void fp8_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
     }
     *reinterpret_cast<uint4*>(dst)     = make_uint4(out[0], out[1], out[2], out[3]);
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(out[4], out[5], out[6], out[7]);
+#endif
 }
 #endif
 
@@ -1047,6 +1052,9 @@ __global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
     const bool full_n = (n0 + 128 <= rows);
     auto swz8 = [](int row, int c8) -> int { return (c8 ^ (row & 7)) * 8; };
     auto unpack_swz = [&](uint4 v, uint16_t (&dst)[128][64], int row, int ch) {
+#if defined(BASALT_HIP_GFX11)
+        gfx11::unpack_e4m3(v, &dst[row][swz8(row, 2 * ch)], &dst[row][swz8(row, 2 * ch + 1)]);
+#else
         const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
         uint32_t out[8];
 #pragma unroll
@@ -1061,6 +1069,7 @@ __global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
         }
         *reinterpret_cast<uint4*>(&dst[row][swz8(row, 2 * ch)])     = make_uint4(out[0], out[1], out[2], out[3]);
         *reinterpret_cast<uint4*>(&dst[row][swz8(row, 2 * ch + 1)]) = make_uint4(out[4], out[5], out[6], out[7]);
+#endif
     };
 
     auto load_tile = [&](int k0, uint4& vx0, uint4& vx1, uint4& vw0, uint4& vw1) {
