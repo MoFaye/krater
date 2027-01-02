@@ -673,7 +673,9 @@ __global__ void __launch_bounds__(128) hip_i8row_shexp_t1_kernel(
                     const int nr = nrow < n_embd ? nrow : n_embd - 1;
                     wq = hip_shexp_load16(reinterpret_cast<const uint8_t*>(w_down + (size_t) nr * 512) + 16 * lane);
                 }
-                float a = dx_d * float(v);
+                // Match the multi-row accumulator's first step before the shuffle reduction so greedy
+                // output does not depend on speculative window width.
+                float a = fmaf(dx_d, float(v), 0.0f);
                 a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
                 a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
                 a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
