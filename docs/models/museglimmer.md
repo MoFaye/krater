@@ -59,7 +59,7 @@ What a prompt chunk's activations are rounded to depends on the pack and the car
 | NVFP4 | NVFP4: the MLP's with the release's static input scales, the attention's with a scale per token | none, FP16 |
 | STQ | MXFP8, a power-of-two scale per 32 values | the same MXFP8 values, multiplied in FP16 |
 
-The quality of these packs has not been measured on Caldera, so there is no [precision](../precision/index.md) page for the model.
+Measured quality: [precision](../precision/museglimmer.md).
 
 ## Memory
 

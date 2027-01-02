@@ -39,7 +39,7 @@ Pre-packed `.caldera` and `.basalt` models are available in the **[Caldera Model
 | **[Gemma-4-26B-A4B](docs/models/gemma4.md)** | 26B (4B MoE) | `NVFP4-F8` | 16 GB | [Model](docs/models/gemma4.md) | [Quality](docs/precision/gemma4.md) |
 | **[Gemma-4-12B](docs/models/gemma4.md)** | 12B Dense | `F8` | 16 GB | [Model](docs/models/gemma4.md) | [Quality](docs/precision/gemma4.md) |
 | **[Qwen3.8-27B](docs/models/qwen38-27b.md)** | 27B Dense | `QUASAR-NVFP4` | 24 GB | [Model](docs/models/qwen38-27b.md) | [Quality](docs/precision/qwen38-27b.md) |
-| **[Muse-Glimmer-1.5-30B](docs/models/museglimmer.md)** | 30B Dense | `STQ-3.00bpw` / `NVFP4` | 16 / 24 GB | [Model](docs/models/museglimmer.md) | - |
+| **[Muse-Glimmer-1.5-30B](docs/models/museglimmer.md)** | 30B Dense | `STQ-3.00bpw` / `NVFP4` | 16 / 24 GB | [Model](docs/models/museglimmer.md) | [Quality](docs/precision/museglimmer.md) |
 | **[Inkling-2-Mini](docs/models/inkling2.md)** | MoE | `NVFP4-MX8` | 16 GB | [Model](docs/models/inkling2.md) | [Quality](docs/precision/inkling2.md) |
 | **[All Supported Models](docs/models/index.md)** | DeepSeek, GLM, HY4, ERNIE, Qwen 3.6 | Various | - | [Index](docs/models/index.md) | [Index](docs/precision/index.md) |
 

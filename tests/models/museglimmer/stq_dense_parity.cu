@@ -6,7 +6,7 @@
 //   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
 //   - CUDA graph capture and replay bitwise identity
-//   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm
+//   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm, and the attention before it
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -414,9 +414,12 @@ void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
 }
 
 // Isolated regression test for fused attn_merge + stq_in(attn_o) + stq_dense_gemm_prepped, including multi-chunk
-// attn_rows (stq_r0 / stq_T) at T = 33 > kRows (16) and exact 32-bit row identity across T = 1, 16, 33.
-void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
-    constexpr int H = 8, KV = 2, HD = mg::kHeadDim, qd = H * HD, E = 512, T_MAX = 33, CAP = 128;
+// attn_rows (stq_r0 / stq_T) at T = 33 > kRows (16) and exact 32-bit row identity across T = 1, 16, 33. H = 32 is Muse
+// Glimmer's own shape, which takes gfx11's attention (attn_g11.cu); H = 8 the shared one.
+void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, int H, cudaStream_t st) {
+    const int qd = H * mg::kHeadDim;
+    const std::string heads = " (" + std::to_string(H) + " heads)";
+    constexpr int KV = 2, HD = mg::kHeadDim, E = 512, T_MAX = 33, CAP = 128;
     HostStqMat mo;
     mo.fill_random(E, qd, 48, 5001);
     mo.upload();
@@ -452,7 +455,9 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     need_cuda(cudaMemcpy(d_vc, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice), "cp vc");
     need_cuda(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "cp pos");
 
-    auto run_attn = [&](int T, bool fused, int row_offset) {
+    // `segs`: a batch window of three conversations (rows 0..4, 5, 6..15), the middle one with k and v exchanged; `swap`:
+    // that conversation alone
+    auto run_attn = [&](int T, bool fused, int row_offset, bool segs = false, bool swap = false) {
         for (int r0 = 0; r0 < T; r0 += mg::kRows) {
             const int n = std::min(mg::kRows, T - r0);
             mg::Attn a{};
@@ -462,7 +467,11 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
             a.ld_gate = qd;
             a.sh = {H, KV, HD, 0, 0};
             a.kv_type = mg::KvType::F16;
-            a.kv.c[0] = {d_kc, d_vc, CAP, 0, 0};
+            a.kv.c[0] = swap ? mg::SegKv{d_vc, d_kc, CAP, 0, 0} : mg::SegKv{d_kc, d_vc, CAP, 0, 0};
+            if (segs) {
+                a.kv.at.n = 3, a.kv.at.row0[1] = 5, a.kv.at.row0[2] = 6, a.kv.at.row0[3] = n;
+                a.kv.c[1] = {d_vc, d_kc, CAP, 0, 0}, a.kv.c[2] = a.kv.c[0];
+            }
             a.max_keys = CAP;
             a.scratch = d_scr;
             a.act = d_act + (size_t) r0 * qd;
@@ -488,7 +497,32 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     const std::vector<float> fus16 = run_attn(16, true, 0);
     const ErrorStats es = compare_vecs(fus33.data(), ref33.data(), ref33.size());
     check(es.agg_rel < 4.0e-3,
-          "attn_merge+stq_in fused vs unfused BF16 parity at T=33 (agg_rel=" + std::to_string(es.agg_rel) + ")");
+          "attn_merge+stq_in fused vs unfused BF16 parity at T=33 (agg_rel=" + std::to_string(es.agg_rel) + ")" + heads);
+
+    // against the same attention and product in double precision
+    std::vector<float> att((size_t) T_MAX * qd), y64((size_t) T_MAX * E);
+    for (int t = 0; t < T_MAX; ++t)
+        for (int h = 0; h < H; ++h) {
+            const size_t at = (size_t) t * qd + (size_t) h * HD, kv = (size_t) (h / (H / KV)) * HD;
+            std::vector<double> score((size_t) pos[t] + 1), sum(HD, 0.0);
+            double top = -1e300, norm = 0.0;
+            for (int c = 0; c <= pos[t]; ++c) {
+                double dot = 0.0;
+                for (int d = 0; d < HD; ++d) dot += (double) q[at + d] * __half2float(kc[(size_t) c * KV * HD + kv + d]);
+                score[(size_t) c] = dot, top = std::max(top, dot);
+            }
+            for (int c = 0; c <= pos[t]; ++c) {
+                const double w = std::exp(score[(size_t) c] - top);
+                norm += w;
+                for (int d = 0; d < HD; ++d) sum[(size_t) d] += w * __half2float(vc[(size_t) c * KV * HD + kv + d]);
+            }
+            for (int d = 0; d < HD; ++d) att[at + d] = (float) (sum[(size_t) d] / norm / (1.0 + std::exp(-(double) gate[at + d])));
+        }
+    cpu::stq_dense_ref_f64(cpu::kStqPairTypeBase + (48 - 24) / 2, mo.trellis.data(), mo.suh.data(), mo.svh.data(), qd, E, att.data(), qd,
+                           T_MAX, y64.data(), E);
+    const ErrorStats e64 = compare_vecs(fus33.data(), y64.data(), y64.size());
+    std::printf("  attn_merge+stq_in%s vs f64: max_abs=%.3e max_rel=%.3e agg_rel=%.3e\n", heads.c_str(), e64.max_abs, e64.max_rel, e64.agg_rel);
+    check(e64.agg_rel < 1.0e-3, "attn_merge+stq_in+gemm_prepped matches f64" + heads);
 
     // Every row 0..32 of chunked T=33 must equal its solo T=1 fused run bit-for-bit, and rows 0..15 must equal T=16.
     bool bit_ok = std::memcmp(fus16.data(), fus33.data(), (size_t) 16 * E * 4) == 0;
@@ -496,7 +530,15 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
         const std::vector<float> solo = run_attn(1, true, t);
         if (std::memcmp(solo.data(), fus33.data() + (size_t) t * E, (size_t) E * 4) != 0) bit_ok = false;
     }
-    check(bit_ok, "attn_merge+stq_in+gemm_prepped bitwise row identity across T=1, 16, 33 (chunked stq_r0)");
+    check(bit_ok, "attn_merge+stq_in+gemm_prepped bitwise row identity across T=1, 16, 33 (chunked stq_r0)" + heads);
+
+    const std::vector<float> seg16 = run_attn(16, true, 0, true);
+    bool seg_ok = true;
+    for (int t = 0; t < 16; ++t) {
+        const std::vector<float> solo = run_attn(1, true, t, false, t == 5);
+        if (std::memcmp(solo.data(), seg16.data() + (size_t) t * E, (size_t) E * 4) != 0) seg_ok = false;
+    }
+    check(seg_ok, "attn_merge+stq_in+gemm_prepped: a batch window's rows are their conversations' alone, bitwise" + heads);
 
     cudaFree(d_q);
     cudaFree(d_gate);
@@ -506,6 +548,57 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_vc);
     cudaFree(d_act);
     cudaFree(d_pos);
+}
+
+// The decode attention into an STQ product's input blocks at Muse Glimmer's shape: a global layer at several lengths, int8 and
+// fp16 caches; the bytes are one read of the keys and values.
+void bench_attention(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int H = 32, KV = 2, HD = mg::kHeadDim, qd = H * HD, T = mg::kRows, CAP = 131072;
+    std::printf("\n=== Decode attention before an STQ product (T=%d) ===\n", T);
+    void *d_q = nullptr, *d_gate = nullptr, *d_scr = nullptr, *d_k = nullptr, *d_v = nullptr, *d_act = nullptr, *d_suh = nullptr, *d_pos = nullptr;
+    const size_t cache = (size_t) CAP * (size_t) mg::kv_cell_bytes(mg::KvType::F16, KV, HD);
+    const std::vector<float> q = make_inputs(T, qd, 7100), gate = make_inputs(T, qd, 7101);
+    const std::vector<uint16_t> suh((size_t) qd, 0x3c00);
+    need_cuda(cudaMalloc(&d_q, q.size() * 4), "attn bench q");
+    need_cuda(cudaMalloc(&d_gate, gate.size() * 4), "attn bench gate");
+    need_cuda(cudaMalloc(&d_scr, mg::attn_scratch_floats(T, H, HD) * 4), "attn bench scratch");
+    need_cuda(cudaMalloc(&d_k, cache), "attn bench k");
+    need_cuda(cudaMalloc(&d_v, cache), "attn bench v");
+    need_cuda(cudaMalloc(&d_act, (size_t) T * qd * 2), "attn bench act");
+    need_cuda(cudaMalloc(&d_suh, suh.size() * 2), "attn bench suh");
+    need_cuda(cudaMalloc(&d_pos, T * 4), "attn bench pos");
+    need_cuda(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "copy q");
+    need_cuda(cudaMemcpy(d_gate, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice), "copy gate");
+    need_cuda(cudaMemcpy(d_suh, suh.data(), suh.size() * 2, cudaMemcpyHostToDevice), "copy suh");
+    need_cuda(cudaMemset(d_k, 0x11, cache), "fill k");
+    need_cuda(cudaMemset(d_v, 0x11, cache), "fill v");
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    need_cuda(cudaEventCreate(&e0), "e0");
+    need_cuda(cudaEventCreate(&e1), "e1");
+    for (const mg::KvType type : {mg::KvType::I8, mg::KvType::F16})
+        for (const int keys : {2048, 8192, 32768, CAP}) {
+            int32_t pos[T];
+            for (int t = 0; t < T; ++t) pos[t] = keys - T + t;
+            need_cuda(cudaMemcpy(d_pos, pos, sizeof pos, cudaMemcpyHostToDevice), "copy pos");
+            mg::Attn a{};
+            a.q = (const float*) d_q, a.pos = (const int32_t*) d_pos, a.gate = (const float*) d_gate, a.ld_gate = qd;
+            a.sh = {H, KV, HD, 0, 0}, a.kv_type = type, a.max_keys = keys, a.scratch = (float*) d_scr, a.act = d_act;
+            a.kv.c[0] = {d_k, d_v, CAP, 0, 0};
+            a.stq_suh = (const uint16_t*) d_suh, a.stq_hi = sc.act_hi, a.stq_inv = sc.act_inv, a.stq_r0 = 0, a.stq_T = T;
+            constexpr int kIter = 40;
+            for (int i = 0; i < 5; ++i) mg::attn_decode(a, T, st);
+            need_cuda(cudaEventRecord(e0, st), "r0");
+            for (int i = 0; i < kIter; ++i) mg::attn_decode(a, T, st);
+            need_cuda(cudaEventRecord(e1, st), "r1");
+            need_cuda(cudaEventSynchronize(e1), "sync");
+            float ms = 0.f;
+            need_cuda(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+            const double us = (double) ms * 1e3 / kIter, bytes = 2.0 * keys * (double) mg::kv_cell_bytes(type, KV, HD);
+            std::printf("  %-4s %6d keys: %8.1f us  (%6.1f GB/s)\n", type == mg::KvType::I8 ? "int8" : "fp16", keys, us, bytes / (us * 1e3));
+        }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    for (void* p : {d_q, d_gate, d_scr, d_k, d_v, d_act, d_suh, d_pos}) cudaFree(p);
 }
 
 void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
@@ -633,8 +726,8 @@ int main(int argc, char** argv) {
     test_geometries_and_t_identity(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
-    test_attn_merge_stq_fusion(sc, st);
-    if (bench) run_bench(sc, st);
+    for (int heads : {8, 32}) test_attn_merge_stq_fusion(sc, heads, st);
+    if (bench) bench_attention(sc, st), run_bench(sc, st);
 
     cudaFree(sc_buf);
     cudaStreamDestroy(st);

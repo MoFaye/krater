@@ -1,7 +1,8 @@
-// src/models/museglimmer/kernels/attn_g11.cu - the decode attention of one conversation's window on the matrix
+// src/models/museglimmer/kernels/attn_g11.cu - the decode attention of a window on the matrix
 // units.  attn_mma.cu reads a tree window's keys once a row (16 rows: 16 times, 6 ms a global layer at 125,000 keys); here
 // kRG rows share a block's keys, a tree's rows too: the keys before the window are every row's own, and the window's cells are
-// loaded once, each row picking its ancestors' among them.
+// loaded once, each row picking its ancestors' among them.  A block's rows are one conversation's: a batch window's blocks
+// start anew at each segment.
 //
 // A row's keys are cut into slices on a fixed grid of positions whose step follows from the row's own position, a slice into
 // tiles of 16; the slices' unnormalized outputs are merged in their order.  So a row's bits depend on nothing beside it, and
@@ -10,6 +11,7 @@
 // fp16 as in the prompt attention, sums and softmax fp32.
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "stq_pair_common.cuh"
 #include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -40,11 +42,15 @@ struct G11 {
     const int32_t* pos;
     const float* gate;
     int64_t ld_gate;
-    SegKv kv;
+    KvSegs kv;                       // at.n >= 1
     float* out;
     uint16_t* act;
     const int32_t* tree;
     int rows, n_kv, window, lb, n;   // lb: log2 of the shortest slice, n: slices a row has at most
+    const uint16_t* stq_suh;         // an STQ product after it (Attn::stq_suh): its input blocks in place of act
+    uint16_t* stq_hi;
+    float* stq_inv;
+    int stq_r0, stq_T;
 };
 
 // log2 of the keys a slice of a row at `pos` holds: at most 64 slices
@@ -96,7 +102,15 @@ __device__ __forceinline__ uint4 channels(const void* base, int64_t cs, int64_t 
 }
 #endif
 
-// grid (rows / kRG, key/value heads, slices): a wave a row
+// blocks of up to kRG rows a window takes, each within a segment
+template <int kRG>
+int row_blocks(const bk::WindowSegs& s) {
+    int n = 0;
+    for (int k = 0; k < s.n; ++k) n += (s.row0[k + 1] - s.row0[k] + kRG - 1) / kRG;
+    return n;
+}
+
+// grid (row_blocks, key/value heads, slices): a wave a row
 template <int KF, int kRG>
 __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 #if defined(BASALT_HIP_GFX11)
@@ -105,9 +119,17 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
     __shared__ __align__(16) __half Vt[HD * kVLd];
     const int tid = threadIdx.x, lane = tid & 31, row16 = lane & 15, half = lane >> 4;
     const int rg = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int h = blockIdx.y, r0 = blockIdx.x * kRG;
+    const int h = blockIdx.y;
+    int seg = 0, b = blockIdx.x;   // the block's segment, and its place among the segment's blocks
+    for (; seg + 1 < a.kv.at.n; ++seg) {
+        const int nb = (a.kv.at.row0[seg + 1] - a.kv.at.row0[seg] + kRG - 1) / kRG;
+        if (b < nb) break;
+        b -= nb;
+    }
+    const int s0 = a.kv.at.row0[seg], s1 = a.kv.at.row0[seg + 1], r0 = s0 + b * kRG;   // the segment's rows s0 .. s1 - 1
+    const SegKv kv = a.kv.c[seg];
     int kmin = 0x7fffffff, kmax = -1, rlo = 0, rhi = -1;
-    for (int j = 0; j < kRG && r0 + j < a.rows; ++j) {
+    for (int j = 0; j < kRG && r0 + j < s1; ++j) {
         int lo, hi;
         slice_of(a, a.pos[r0 + j], blockIdx.z, lo, hi);
         if (hi < lo) continue;
@@ -116,7 +138,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
     }
     if (kmax < 0) return;
     const bool mine = rhi >= rlo;
-    const int row = r0 + (r0 + rg < a.rows ? rg : 0);
+    const int row = r0 + (r0 + rg < s1 ? rg : 0);
     const int32_t* tt = a.tree ? a.tree + (size_t) row * kTreeSlots : nullptr;
     const int w0 = tt ? tt[0] : 0x7fffffff, tw = w0 >> 4;   // the window's first key, the first tile that holds one
     const int t0 = kmin >> 4, t1 = kmax >> 4, te = min(t1, tw - 1);   // tiles t0 .. te: every row's own positions
@@ -146,8 +168,8 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 #pragma unroll
         for (int u = 0; u < NX; ++u) {
             const int i = tid + u % (NX / 2) * kT, j = i >> 4, c = i & 15;
-            const int64_t cell = (int64_t) min(max(base + j, lo), hi) % a.kv.cap;
-            nx[u] = u < NX / 2 ? channels<KF>(a.kv.k, a.kv.cs, cell, a.n_kv, h, c) : channels<KF>(a.kv.v, a.kv.vcs, cell, a.n_kv, h, c);
+            const int64_t cell = (int64_t) min(max(base + j, lo), hi) % kv.cap;
+            nx[u] = u < NX / 2 ? channels<KF>(kv.k, kv.cs, cell, a.n_kv, h, c) : channels<KF>(kv.v, kv.vcs, cell, a.n_kv, h, c);
         }
     };
     const auto put = [&]() {
@@ -261,7 +283,7 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
         __syncthreads();
     }
     if (t1 >= tw) {   // the window's own cells and those before them in the tile
-        fetch(tw * 16, 0, w0 + a.rows - 1);
+        fetch(tw * 16, 0, w0 + (s1 - s0) - 1);
         put();
         __syncthreads();
 #pragma unroll 1
@@ -278,8 +300,9 @@ __global__ void __launch_bounds__(kRG * 32) attn_g11_kernel(const G11 a) {
 #endif
 }
 
-// grid (rows * heads): a row's slices merged in the order of their keys, times sigmoid(gate), as the next product's bf16 rows
-template <int N>
+// grid (rows * heads): a row's slices merged in the order of their keys, times sigmoid(gate), as the next product's bf16 rows,
+// or as the input blocks of an STQ one (attn.cu's merge)
+template <int N, bool kStq>
 __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 #if defined(BASALT_HIP_GFX11)
     __shared__ float wt[N];
@@ -311,7 +334,15 @@ __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 #pragma unroll
     for (int c = 0; c < N; ++c)
         if (c < n) A += pv[c] * wt[c];
-    a.act[((size_t) row * H + head) * HD + d] = bk::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
+    const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
+    if constexpr (kStq) {
+        __shared__ float had[HD], most[HD / 32];
+        const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * HD + d]));
+        stq_detail::split128_hi(stq_detail::fwht128(o * sv, had, d), most, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0,
+                                a.stq_r0 + row, a.stq_T, H * HD, head, (unsigned) d);
+    } else {
+        a.act[((size_t) row * H + head) * HD + d] = bk::bf16_from_f32(o);
+    }
 #endif
 }
 
@@ -319,13 +350,18 @@ __global__ void __launch_bounds__(HD) attn_g11_merge_kernel(const G11 a) {
 
 bool attn_g11(const Attn& d, int rows, cudaStream_t st) {
     static const char* off = std::getenv("BASALT_GLIMMER_ATTN");
-    if (d.kv.at.n > 0 || d.stq_suh || d.sh.hd != HD || d.sh.n_head != d.sh.n_kv * G || (off && off[0] == '0') || !basalt::gpu::has_gfx11_wmma())
+    if (d.sh.hd != HD || d.sh.n_head != d.sh.n_kv * G || (off && off[0] == '0') || !basalt::gpu::has_gfx11_wmma())
         return false;
     G11 a;
-    a.q = d.q, a.pos = d.pos, a.gate = d.gate, a.ld_gate = d.ld_gate, a.kv = d.kv.c[0], a.out = d.scratch;
+    a.q = d.q, a.pos = d.pos, a.gate = d.gate, a.ld_gate = d.ld_gate, a.kv = d.kv, a.out = d.scratch;
     a.act = static_cast<uint16_t*>(d.act), a.tree = d.tree, a.rows = rows, a.n_kv = d.sh.n_kv, a.window = d.sh.window;
-    if (!a.kv.cs) a.kv.cs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
-    if (!a.kv.vcs) a.kv.vcs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
+    a.stq_suh = d.stq_suh, a.stq_hi = d.stq_hi, a.stq_inv = d.stq_inv, a.stq_r0 = d.stq_r0, a.stq_T = d.stq_T;
+    if (a.kv.at.n == 0) a.kv.at.n = 1, a.kv.at.row0[0] = 0, a.kv.at.row0[1] = rows;
+    for (int k = 0; k < a.kv.at.n; ++k) {
+        SegKv& c = a.kv.c[k];
+        if (!c.cs) c.cs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
+        if (!c.vcs) c.vcs = kv_cell_bytes(d.kv_type, a.n_kv, HD);
+    }
     a.lb = 7;
     a.n = a.window > 0 ? (a.window >> a.lb) + 2 : (int) std::min<int64_t>(64, ((d.max_keys - 1) >> a.lb) + 1);
     if (a.n > kMaxChunks) return false;
@@ -335,14 +371,22 @@ bool attn_g11(const Attn& d, int rows, cudaStream_t st) {
                             : d.kv_type == KvType::N4 ? attn_g11_kernel<(int) KvType::N4, RG>
                             : d.kv_type == KvType::I8 ? attn_g11_kernel<(int) KvType::I8, RG>
                                                       : attn_g11_kernel<(int) KvType::F8, RG>;
-        bk::launch_pdl(kernel, dim3((unsigned) (rows + RG - 1) / RG, (unsigned) a.n_kv, (unsigned) a.n), dim3(RG * 32), 0, st, a);
+        bk::launch_pdl(kernel, dim3((unsigned) row_blocks<RG>(a.kv.at), (unsigned) a.n_kv, (unsigned) a.n), dim3(RG * 32), 0, st, a);
     };
     // more rows a block read the keys fewer times, fewer fill the card with short ones (16 rows: 741 against 969 us at 125,000
     // keys, 54 against 36 at 2,048)
     if (a.window == 0 && d.max_keys > 8192 && rows > 4) go(std::integral_constant<int, 8>{});
     else go(std::integral_constant<int, 4>{});
-    const auto merge = a.n <= 10 ? attn_g11_merge_kernel<10> : a.n <= 18 ? attn_g11_merge_kernel<18> : a.n <= 32 ? attn_g11_merge_kernel<32> : attn_g11_merge_kernel<64>;
-    bk::launch_pdl(merge, dim3((unsigned) (rows * d.sh.n_head)), dim3(HD), 0, st, a);
+    const auto merge = [&](auto stq) {
+        constexpr bool kStq = decltype(stq)::value;
+        const auto kernel = a.n <= 10   ? attn_g11_merge_kernel<10, kStq>
+                            : a.n <= 18 ? attn_g11_merge_kernel<18, kStq>
+                            : a.n <= 32 ? attn_g11_merge_kernel<32, kStq>
+                                        : attn_g11_merge_kernel<64, kStq>;
+        bk::launch_pdl(kernel, dim3((unsigned) (rows * d.sh.n_head)), dim3(HD), 0, st, a);
+    };
+    if (d.stq_suh) merge(std::true_type{});
+    else merge(std::false_type{});
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("museglimmer attn_g11: ") + cudaGetErrorString(e));
     return true;
 }
