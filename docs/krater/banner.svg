@@ -1,0 +1,372 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 256" width="880" height="256" role="img" aria-label="Krater: local LLM inference engine for AMD Radeon RX 7900 XTX. Qwen4-35B-A3B: 374 tok/s generation, 8,182 tok/s prompt. Mistral 5 Nano 95B: 165 tok/s generation, 4,662 tok/s prompt. Muse Glimmer 1.5 30B: 149 tok/s generation, 1,617 tok/s prompt.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="58%" stop-color="#0b0f15"/>
+      <stop offset="100%" stop-color="#130f14"/>
+    </linearGradient>
+    <radialGradient id="craterGlow" cx="718" cy="118" r="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff5438" stop-opacity="0.24"/>
+      <stop offset="46%" stop-color="#d43025" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0b0f15" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wordFg" x1="0" y1="54" x2="0" y2="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7f9fc"/>
+      <stop offset="55%" stop-color="#dfe6f0"/>
+      <stop offset="100%" stop-color="#bcc8d8"/>
+    </linearGradient>
+    <pattern id="ansiShade" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#df4135"/>
+      <rect x="0" y="2" width="4" height="1.2" fill="#821915" opacity="0.58"/>
+    </pattern>
+    <linearGradient id="sweepGrad" x1="0" y1="0" x2="1" y2="0.25">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect width="880" height="256" rx="12"/>
+    </clipPath>
+    <clipPath id="wordClip">
+      <path d="M36.0 54.0h18.8v10.8h-18.8zM83.0 54.0h18.8v10.8h-18.8zM36.0 64.6h18.8v10.8h-18.8zM73.6 64.6h18.8v10.8h-18.8zM36.0 75.2h18.8v10.8h-18.8zM64.2 75.2h18.8v10.8h-18.8zM36.0 85.8h37.6v10.8h-37.6zM36.0 96.4h18.8v10.8h-18.8zM64.2 96.4h18.8v10.8h-18.8zM36.0 107.0h18.8v10.8h-18.8zM73.6 107.0h18.8v10.8h-18.8zM36.0 117.6h18.8v10.8h-18.8zM83.0 117.6h18.8v10.8h-18.8zM114.5 54.0h56.4v10.8h-56.4zM114.5 64.6h18.8v10.8h-18.8zM161.5 64.6h18.8v10.8h-18.8zM114.5 75.2h18.8v10.8h-18.8zM161.5 75.2h18.8v10.8h-18.8zM114.5 85.8h56.4v10.8h-56.4zM114.5 96.4h18.8v10.8h-18.8zM142.7 96.4h18.8v10.8h-18.8zM114.5 107.0h18.8v10.8h-18.8zM152.1 107.0h18.8v10.8h-18.8zM114.5 117.6h18.8v10.8h-18.8zM161.5 117.6h18.8v10.8h-18.8zM202.4 54.0h47.0v10.8h-47.0zM193.0 64.6h18.8v10.8h-18.8zM240.0 64.6h18.8v10.8h-18.8zM193.0 75.2h18.8v10.8h-18.8zM240.0 75.2h18.8v10.8h-18.8zM193.0 85.8h65.8v10.8h-65.8zM193.0 96.4h18.8v10.8h-18.8zM240.0 96.4h18.8v10.8h-18.8zM193.0 107.0h18.8v10.8h-18.8zM240.0 107.0h18.8v10.8h-18.8zM193.0 117.6h18.8v10.8h-18.8zM240.0 117.6h18.8v10.8h-18.8zM271.5 54.0h65.8v10.8h-65.8zM290.3 64.6h28.2v10.8h-28.2zM290.3 75.2h28.2v10.8h-28.2zM290.3 85.8h28.2v10.8h-28.2zM290.3 96.4h28.2v10.8h-28.2zM290.3 107.0h28.2v10.8h-28.2zM290.3 117.6h28.2v10.8h-28.2zM350.0 54.0h65.8v10.8h-65.8zM350.0 64.6h18.8v10.8h-18.8zM350.0 75.2h18.8v10.8h-18.8zM350.0 85.8h56.4v10.8h-56.4zM350.0 96.4h18.8v10.8h-18.8zM350.0 107.0h18.8v10.8h-18.8zM350.0 117.6h65.8v10.8h-65.8zM428.4 54.0h56.4v10.8h-56.4zM428.4 64.6h18.8v10.8h-18.8zM475.4 64.6h18.8v10.8h-18.8zM428.4 75.2h18.8v10.8h-18.8zM475.4 75.2h18.8v10.8h-18.8zM428.4 85.8h56.4v10.8h-56.4zM428.4 96.4h18.8v10.8h-18.8zM456.6 96.4h18.8v10.8h-18.8zM428.4 107.0h18.8v10.8h-18.8zM466.1 107.0h18.8v10.8h-18.8zM428.4 117.6h18.8v10.8h-18.8zM475.4 117.6h18.8v10.8h-18.8z"/>
+    </clipPath>
+    <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="1" fill="#ffffff" opacity="0.018"/>
+    </pattern>
+  </defs>
+
+  <style>
+    .mono { font-family: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Consolas, 'DejaVu Sans Mono', Menlo, monospace; }
+    .cursor { animation: blink 1.15s steps(1, end) infinite; }
+    .ember { animation: pulse 4.4s ease-in-out infinite; }
+    .sweep { transform: translateX(-140px); animation: glint 8s linear infinite; }
+    @keyframes blink {
+      0%, 54% { opacity: 1; }
+      55%, 100% { opacity: 0; }
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.78; }
+      50% { opacity: 1; }
+    }
+    @keyframes glint {
+      0% { transform: translateX(-140px); }
+      20%, 100% { transform: translateX(580px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .cursor, .ember, .sweep { animation: none; }
+    }
+  </style>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Base obsidian terminal card -->
+    <rect width="880" height="256" fill="url(#bg)"/>
+    <rect width="880" height="256" fill="url(#craterGlow)"/>
+    <rect width="880" height="256" fill="url(#scanlines)"/>
+
+    <!-- Top terminal status bar -->
+    <rect x="0" y="0" width="880" height="32" fill="#131922" opacity="0.9"/>
+    <line x1="0" y1="32.5" x2="880" y2="32.5" stroke="#222c3a" stroke-width="1"/>
+    <circle cx="22" cy="16" r="4" fill="#e84a3c"/>
+    <circle cx="36" cy="16" r="3.5" fill="#2c3645"/>
+    <circle cx="49" cy="16" r="3.5" fill="#2c3645"/>
+    <text x="68" y="20" class="mono" font-size="11.5" fill="#8b98ab" letter-spacing="0.4">krater · gfx1100 · rdna 3 · rocm 7.10</text>
+    <text x="844" y="20" class="mono" font-size="11.5" fill="#738296" text-anchor="end" letter-spacing="0.3">RX 7900 XTX · 24 GB</text>
+
+    <!-- ASCII Topographic Crater Relief (right) -->
+    <g class="mono" font-size="11.8" text-anchor="middle" font-weight="600">
+      <text x="650.8" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="659.2" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="667.6" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="676.0" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="684.4" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="692.8" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="701.2" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="709.6" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="718.0" y="70.2" fill="#455468" opacity="0.72">=</text>
+      <text x="726.4" y="70.2" fill="#455468" opacity="0.72">=</text>
+      <text x="734.8" y="70.2" fill="#455468" opacity="0.72">=</text>
+      <text x="743.2" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="751.6" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="760.0" y="70.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="768.4" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="776.8" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="785.2" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="793.6" y="70.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="625.6" y="81.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="634.0" y="81.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="642.4" y="81.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="650.8" y="81.6" fill="#455468" opacity="0.72">=</text>
+      <text x="659.2" y="81.6" fill="#455468" opacity="0.72">=</text>
+      <text x="667.6" y="81.6" fill="#627389" opacity="0.78">+</text>
+      <text x="676.0" y="81.6" fill="#627389" opacity="0.78">+</text>
+      <text x="684.4" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="692.8" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="701.2" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="709.6" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="718.0" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="726.4" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="734.8" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="743.2" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="751.6" y="81.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="760.0" y="81.6" fill="#627389" opacity="0.78">+</text>
+      <text x="768.4" y="81.6" fill="#627389" opacity="0.78">+</text>
+      <text x="776.8" y="81.6" fill="#455468" opacity="0.72">=</text>
+      <text x="785.2" y="81.6" fill="#455468" opacity="0.72">=</text>
+      <text x="793.6" y="81.6" fill="#455468" opacity="0.72">=</text>
+      <text x="802.0" y="81.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="810.4" y="81.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="818.8" y="81.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="827.2" y="81.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="608.8" y="93.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="617.2" y="93.0" fill="#313d4d" opacity="0.68">:</text>
+      <text x="625.6" y="93.0" fill="#455468" opacity="0.72">=</text>
+      <text x="634.0" y="93.0" fill="#455468" opacity="0.72">=</text>
+      <text x="642.4" y="93.0" fill="#627389" opacity="0.78">+</text>
+      <text x="650.8" y="93.0" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="659.2" y="93.0" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="667.6" y="93.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="676.0" y="93.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="684.4" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="692.8" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="701.2" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="709.6" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="718.0" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="726.4" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="734.8" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="743.2" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="751.6" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="760.0" y="93.0" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="768.4" y="93.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="776.8" y="93.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="785.2" y="93.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="793.6" y="93.0" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="802.0" y="93.0" fill="#627389" opacity="0.78">+</text>
+      <text x="810.4" y="93.0" fill="#455468" opacity="0.72">=</text>
+      <text x="818.8" y="93.0" fill="#313d4d" opacity="0.68">:</text>
+      <text x="827.2" y="93.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="835.6" y="93.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="600.4" y="104.4" fill="#313d4d" opacity="0.68">:</text>
+      <text x="608.8" y="104.4" fill="#455468" opacity="0.72">=</text>
+      <text x="617.2" y="104.4" fill="#627389" opacity="0.78">+</text>
+      <text x="625.6" y="104.4" fill="#627389" opacity="0.78">+</text>
+      <text x="634.0" y="104.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="642.4" y="104.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="650.8" y="104.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="659.2" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="667.6" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="676.0" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="684.4" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="692.8" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="701.2" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="709.6" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="718.0" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="726.4" y="104.4" fill="#c93d32" opacity="0.90">=</text>
+      <text x="734.8" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="743.2" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="751.6" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="760.0" y="104.4" fill="#8e3934" opacity="0.84">%</text>
+      <text x="768.4" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="776.8" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="785.2" y="104.4" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="793.6" y="104.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="802.0" y="104.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="810.4" y="104.4" fill="#627389" opacity="0.78">+</text>
+      <text x="818.8" y="104.4" fill="#455468" opacity="0.72">=</text>
+      <text x="827.2" y="104.4" fill="#313d4d" opacity="0.68">:</text>
+      <text x="835.6" y="104.4" fill="#232c39" opacity="0.62">.</text>
+      <text x="600.4" y="115.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="608.8" y="115.8" fill="#455468" opacity="0.72">=</text>
+      <text x="617.2" y="115.8" fill="#627389" opacity="0.78">+</text>
+      <text x="625.6" y="115.8" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="634.0" y="115.8" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="642.4" y="115.8" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="650.8" y="115.8" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="659.2" y="115.8" fill="#8e3934" opacity="0.84">%</text>
+      <text x="667.6" y="115.8" fill="#8e3934" opacity="0.84">%</text>
+      <text x="676.0" y="115.8" fill="#c93d32" opacity="0.90">=</text>
+      <text x="684.4" y="115.8" fill="#c93d32" opacity="0.90">=</text>
+      <text x="751.6" y="115.8" fill="#c93d32" opacity="0.90">=</text>
+      <text x="760.0" y="115.8" fill="#c93d32" opacity="0.90">=</text>
+      <text x="768.4" y="115.8" fill="#8e3934" opacity="0.84">%</text>
+      <text x="776.8" y="115.8" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="785.2" y="115.8" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="793.6" y="115.8" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="802.0" y="115.8" fill="#627389" opacity="0.78">+</text>
+      <text x="810.4" y="115.8" fill="#455468" opacity="0.72">=</text>
+      <text x="818.8" y="115.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="827.2" y="115.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="835.6" y="115.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="600.4" y="127.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="608.8" y="127.2" fill="#455468" opacity="0.72">=</text>
+      <text x="617.2" y="127.2" fill="#455468" opacity="0.72">=</text>
+      <text x="625.6" y="127.2" fill="#627389" opacity="0.78">+</text>
+      <text x="634.0" y="127.2" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="642.4" y="127.2" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="650.8" y="127.2" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="659.2" y="127.2" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="667.6" y="127.2" fill="#8e3934" opacity="0.84">%</text>
+      <text x="676.0" y="127.2" fill="#8e3934" opacity="0.84">%</text>
+      <text x="684.4" y="127.2" fill="#c93d32" opacity="0.90">=</text>
+      <text x="751.6" y="127.2" fill="#c93d32" opacity="0.90">=</text>
+      <text x="760.0" y="127.2" fill="#8e3934" opacity="0.84">%</text>
+      <text x="768.4" y="127.2" fill="#eaf1fa" opacity="0.96">#</text>
+      <text x="776.8" y="127.2" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="785.2" y="127.2" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="793.6" y="127.2" fill="#627389" opacity="0.78">+</text>
+      <text x="802.0" y="127.2" fill="#455468" opacity="0.72">=</text>
+      <text x="810.4" y="127.2" fill="#313d4d" opacity="0.68">:</text>
+      <text x="818.8" y="127.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="827.2" y="127.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="608.8" y="138.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="617.2" y="138.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="625.6" y="138.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="634.0" y="138.6" fill="#455468" opacity="0.72">=</text>
+      <text x="642.4" y="138.6" fill="#627389" opacity="0.78">+</text>
+      <text x="650.8" y="138.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="659.2" y="138.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="667.6" y="138.6" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="676.0" y="138.6" fill="#8e3934" opacity="0.84">%</text>
+      <text x="684.4" y="138.6" fill="#8e3934" opacity="0.84">%</text>
+      <text x="692.8" y="138.6" fill="#c93d32" opacity="0.90">=</text>
+      <text x="743.2" y="138.6" fill="#c93d32" opacity="0.90">=</text>
+      <text x="751.6" y="138.6" fill="#c93d32" opacity="0.90">=</text>
+      <text x="760.0" y="138.6" fill="#8e3934" opacity="0.84">%</text>
+      <text x="768.4" y="138.6" fill="#b8c6d8" opacity="0.86">*</text>
+      <text x="776.8" y="138.6" fill="#b8c6d8" opacity="0.86">*</text>
+      <text x="785.2" y="138.6" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="793.6" y="138.6" fill="#627389" opacity="0.78">+</text>
+      <text x="802.0" y="138.6" fill="#455468" opacity="0.72">=</text>
+      <text x="810.4" y="138.6" fill="#313d4d" opacity="0.68">:</text>
+      <text x="818.8" y="138.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="827.2" y="138.6" fill="#232c39" opacity="0.62">.</text>
+      <text x="625.6" y="150.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="634.0" y="150.0" fill="#313d4d" opacity="0.68">:</text>
+      <text x="642.4" y="150.0" fill="#313d4d" opacity="0.68">:</text>
+      <text x="650.8" y="150.0" fill="#455468" opacity="0.72">=</text>
+      <text x="659.2" y="150.0" fill="#627389" opacity="0.78">+</text>
+      <text x="667.6" y="150.0" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="676.0" y="150.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="684.4" y="150.0" fill="#b8c6d8" opacity="0.86">*</text>
+      <text x="692.8" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="701.2" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="709.6" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="718.0" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="726.4" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="734.8" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="743.2" y="150.0" fill="#8e3934" opacity="0.84">%</text>
+      <text x="751.6" y="150.0" fill="#b8c6d8" opacity="0.86">*</text>
+      <text x="760.0" y="150.0" fill="#b8c6d8" opacity="0.86">*</text>
+      <text x="768.4" y="150.0" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="776.8" y="150.0" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="785.2" y="150.0" fill="#627389" opacity="0.78">+</text>
+      <text x="793.6" y="150.0" fill="#455468" opacity="0.72">=</text>
+      <text x="802.0" y="150.0" fill="#313d4d" opacity="0.68">:</text>
+      <text x="810.4" y="150.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="818.8" y="150.0" fill="#232c39" opacity="0.62">.</text>
+      <text x="634.0" y="161.4" fill="#232c39" opacity="0.62">.</text>
+      <text x="642.4" y="161.4" fill="#232c39" opacity="0.62">.</text>
+      <text x="650.8" y="161.4" fill="#313d4d" opacity="0.68">:</text>
+      <text x="659.2" y="161.4" fill="#455468" opacity="0.72">=</text>
+      <text x="667.6" y="161.4" fill="#627389" opacity="0.78">+</text>
+      <text x="676.0" y="161.4" fill="#627389" opacity="0.78">+</text>
+      <text x="684.4" y="161.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="692.8" y="161.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="701.2" y="161.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="709.6" y="161.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="718.0" y="161.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="726.4" y="161.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="734.8" y="161.4" fill="#e2eaf4" opacity="0.94">#</text>
+      <text x="743.2" y="161.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="751.6" y="161.4" fill="#9aaac0" opacity="0.84">*</text>
+      <text x="760.0" y="161.4" fill="#627389" opacity="0.78">+</text>
+      <text x="768.4" y="161.4" fill="#627389" opacity="0.78">+</text>
+      <text x="776.8" y="161.4" fill="#455468" opacity="0.72">=</text>
+      <text x="785.2" y="161.4" fill="#313d4d" opacity="0.68">:</text>
+      <text x="793.6" y="161.4" fill="#313d4d" opacity="0.68">:</text>
+      <text x="802.0" y="161.4" fill="#232c39" opacity="0.62">.</text>
+      <text x="810.4" y="161.4" fill="#232c39" opacity="0.62">.</text>
+      <text x="650.8" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="659.2" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="667.6" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="676.0" y="172.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="684.4" y="172.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="692.8" y="172.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="701.2" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="709.6" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="718.0" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="726.4" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="734.8" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="743.2" y="172.8" fill="#455468" opacity="0.72">=</text>
+      <text x="751.6" y="172.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="760.0" y="172.8" fill="#313d4d" opacity="0.68">:</text>
+      <text x="768.4" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="776.8" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="785.2" y="172.8" fill="#232c39" opacity="0.62">.</text>
+      <text x="692.8" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="701.2" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="709.6" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="718.0" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="726.4" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="734.8" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="743.2" y="184.2" fill="#232c39" opacity="0.62">.</text>
+      <text x="751.6" y="184.2" fill="#232c39" opacity="0.62">.</text>
+    </g>
+    <g class="mono ember" font-size="11.8" text-anchor="middle" font-weight="700">
+      <text x="692.8" y="115.8" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="701.2" y="115.8" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="709.6" y="115.8" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="718.0" y="115.8" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="726.4" y="115.8" fill="#ff7847" opacity="0.98">*</text>
+      <text x="734.8" y="115.8" fill="#ff7847" opacity="0.98">*</text>
+      <text x="743.2" y="115.8" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="692.8" y="127.2" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="701.2" y="127.2" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="709.6" y="127.2" fill="#ffc46b">@</text>
+      <text x="718.0" y="127.2" fill="#ffc46b">@</text>
+      <text x="726.4" y="127.2" fill="#ffc46b">@</text>
+      <text x="734.8" y="127.2" fill="#ff7847" opacity="0.98">*</text>
+      <text x="743.2" y="127.2" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="701.2" y="138.6" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="709.6" y="138.6" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="718.0" y="138.6" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="726.4" y="138.6" fill="#ec4e3d" opacity="0.95">+</text>
+      <text x="734.8" y="138.6" fill="#ec4e3d" opacity="0.95">+</text>
+    </g>
+
+    <!-- KRATER ANSI-Shadow Vector Wordmark (left) -->
+    <path d="M41.4 59.4h18.8v10.8h-18.8zM88.4 59.4h18.8v10.8h-18.8zM41.4 70.0h18.8v10.8h-18.8zM79.0 70.0h18.8v10.8h-18.8zM41.4 80.6h18.8v10.8h-18.8zM69.6 80.6h18.8v10.8h-18.8zM41.4 91.2h37.6v10.8h-37.6zM41.4 101.8h18.8v10.8h-18.8zM69.6 101.8h18.8v10.8h-18.8zM41.4 112.4h18.8v10.8h-18.8zM79.0 112.4h18.8v10.8h-18.8zM41.4 123.0h18.8v10.8h-18.8zM88.4 123.0h18.8v10.8h-18.8zM119.9 59.4h56.4v10.8h-56.4zM119.9 70.0h18.8v10.8h-18.8zM166.9 70.0h18.8v10.8h-18.8zM119.9 80.6h18.8v10.8h-18.8zM166.9 80.6h18.8v10.8h-18.8zM119.9 91.2h56.4v10.8h-56.4zM119.9 101.8h18.8v10.8h-18.8zM148.1 101.8h18.8v10.8h-18.8zM119.9 112.4h18.8v10.8h-18.8zM157.5 112.4h18.8v10.8h-18.8zM119.9 123.0h18.8v10.8h-18.8zM166.9 123.0h18.8v10.8h-18.8zM207.8 59.4h47.0v10.8h-47.0zM198.4 70.0h18.8v10.8h-18.8zM245.4 70.0h18.8v10.8h-18.8zM198.4 80.6h18.8v10.8h-18.8zM245.4 80.6h18.8v10.8h-18.8zM198.4 91.2h65.8v10.8h-65.8zM198.4 101.8h18.8v10.8h-18.8zM245.4 101.8h18.8v10.8h-18.8zM198.4 112.4h18.8v10.8h-18.8zM245.4 112.4h18.8v10.8h-18.8zM198.4 123.0h18.8v10.8h-18.8zM245.4 123.0h18.8v10.8h-18.8zM276.9 59.4h65.8v10.8h-65.8zM295.7 70.0h28.2v10.8h-28.2zM295.7 80.6h28.2v10.8h-28.2zM295.7 91.2h28.2v10.8h-28.2zM295.7 101.8h28.2v10.8h-28.2zM295.7 112.4h28.2v10.8h-28.2zM295.7 123.0h28.2v10.8h-28.2zM355.4 59.4h65.8v10.8h-65.8zM355.4 70.0h18.8v10.8h-18.8zM355.4 80.6h18.8v10.8h-18.8zM355.4 91.2h56.4v10.8h-56.4zM355.4 101.8h18.8v10.8h-18.8zM355.4 112.4h18.8v10.8h-18.8zM355.4 123.0h65.8v10.8h-65.8zM433.8 59.4h56.4v10.8h-56.4zM433.8 70.0h18.8v10.8h-18.8zM480.8 70.0h18.8v10.8h-18.8zM433.8 80.6h18.8v10.8h-18.8zM480.8 80.6h18.8v10.8h-18.8zM433.8 91.2h56.4v10.8h-56.4zM433.8 101.8h18.8v10.8h-18.8zM462.0 101.8h18.8v10.8h-18.8zM433.8 112.4h18.8v10.8h-18.8zM471.4 112.4h18.8v10.8h-18.8zM433.8 123.0h18.8v10.8h-18.8zM480.8 123.0h18.8v10.8h-18.8z" fill="url(#ansiShade)"/>
+    <path d="M37.8 55.8h18.8v10.8h-18.8zM84.8 55.8h18.8v10.8h-18.8zM37.8 66.4h18.8v10.8h-18.8zM75.4 66.4h18.8v10.8h-18.8zM37.8 77.0h18.8v10.8h-18.8zM66.0 77.0h18.8v10.8h-18.8zM37.8 87.6h37.6v10.8h-37.6zM37.8 98.2h18.8v10.8h-18.8zM66.0 98.2h18.8v10.8h-18.8zM37.8 108.8h18.8v10.8h-18.8zM75.4 108.8h18.8v10.8h-18.8zM37.8 119.4h18.8v10.8h-18.8zM84.8 119.4h18.8v10.8h-18.8zM116.3 55.8h56.4v10.8h-56.4zM116.3 66.4h18.8v10.8h-18.8zM163.3 66.4h18.8v10.8h-18.8zM116.3 77.0h18.8v10.8h-18.8zM163.3 77.0h18.8v10.8h-18.8zM116.3 87.6h56.4v10.8h-56.4zM116.3 98.2h18.8v10.8h-18.8zM144.5 98.2h18.8v10.8h-18.8zM116.3 108.8h18.8v10.8h-18.8zM153.9 108.8h18.8v10.8h-18.8zM116.3 119.4h18.8v10.8h-18.8zM163.3 119.4h18.8v10.8h-18.8zM204.2 55.8h47.0v10.8h-47.0zM194.8 66.4h18.8v10.8h-18.8zM241.8 66.4h18.8v10.8h-18.8zM194.8 77.0h18.8v10.8h-18.8zM241.8 77.0h18.8v10.8h-18.8zM194.8 87.6h65.8v10.8h-65.8zM194.8 98.2h18.8v10.8h-18.8zM241.8 98.2h18.8v10.8h-18.8zM194.8 108.8h18.8v10.8h-18.8zM241.8 108.8h18.8v10.8h-18.8zM194.8 119.4h18.8v10.8h-18.8zM241.8 119.4h18.8v10.8h-18.8zM273.3 55.8h65.8v10.8h-65.8zM292.1 66.4h28.2v10.8h-28.2zM292.1 77.0h28.2v10.8h-28.2zM292.1 87.6h28.2v10.8h-28.2zM292.1 98.2h28.2v10.8h-28.2zM292.1 108.8h28.2v10.8h-28.2zM292.1 119.4h28.2v10.8h-28.2zM351.8 55.8h65.8v10.8h-65.8zM351.8 66.4h18.8v10.8h-18.8zM351.8 77.0h18.8v10.8h-18.8zM351.8 87.6h56.4v10.8h-56.4zM351.8 98.2h18.8v10.8h-18.8zM351.8 108.8h18.8v10.8h-18.8zM351.8 119.4h65.8v10.8h-65.8zM430.2 55.8h56.4v10.8h-56.4zM430.2 66.4h18.8v10.8h-18.8zM477.2 66.4h18.8v10.8h-18.8zM430.2 77.0h18.8v10.8h-18.8zM477.2 77.0h18.8v10.8h-18.8zM430.2 87.6h56.4v10.8h-56.4zM430.2 98.2h18.8v10.8h-18.8zM458.4 98.2h18.8v10.8h-18.8zM430.2 108.8h18.8v10.8h-18.8zM467.9 108.8h18.8v10.8h-18.8zM430.2 119.4h18.8v10.8h-18.8zM477.2 119.4h18.8v10.8h-18.8z" fill="#0b0f15"/>
+    <path d="M36.0 54.0h18.8v10.8h-18.8zM83.0 54.0h18.8v10.8h-18.8zM36.0 64.6h18.8v10.8h-18.8zM73.6 64.6h18.8v10.8h-18.8zM36.0 75.2h18.8v10.8h-18.8zM64.2 75.2h18.8v10.8h-18.8zM36.0 85.8h37.6v10.8h-37.6zM36.0 96.4h18.8v10.8h-18.8zM64.2 96.4h18.8v10.8h-18.8zM36.0 107.0h18.8v10.8h-18.8zM73.6 107.0h18.8v10.8h-18.8zM36.0 117.6h18.8v10.8h-18.8zM83.0 117.6h18.8v10.8h-18.8zM114.5 54.0h56.4v10.8h-56.4zM114.5 64.6h18.8v10.8h-18.8zM161.5 64.6h18.8v10.8h-18.8zM114.5 75.2h18.8v10.8h-18.8zM161.5 75.2h18.8v10.8h-18.8zM114.5 85.8h56.4v10.8h-56.4zM114.5 96.4h18.8v10.8h-18.8zM142.7 96.4h18.8v10.8h-18.8zM114.5 107.0h18.8v10.8h-18.8zM152.1 107.0h18.8v10.8h-18.8zM114.5 117.6h18.8v10.8h-18.8zM161.5 117.6h18.8v10.8h-18.8zM202.4 54.0h47.0v10.8h-47.0zM193.0 64.6h18.8v10.8h-18.8zM240.0 64.6h18.8v10.8h-18.8zM193.0 75.2h18.8v10.8h-18.8zM240.0 75.2h18.8v10.8h-18.8zM193.0 85.8h65.8v10.8h-65.8zM193.0 96.4h18.8v10.8h-18.8zM240.0 96.4h18.8v10.8h-18.8zM193.0 107.0h18.8v10.8h-18.8zM240.0 107.0h18.8v10.8h-18.8zM193.0 117.6h18.8v10.8h-18.8zM240.0 117.6h18.8v10.8h-18.8zM271.5 54.0h65.8v10.8h-65.8zM290.3 64.6h28.2v10.8h-28.2zM290.3 75.2h28.2v10.8h-28.2zM290.3 85.8h28.2v10.8h-28.2zM290.3 96.4h28.2v10.8h-28.2zM290.3 107.0h28.2v10.8h-28.2zM290.3 117.6h28.2v10.8h-28.2zM350.0 54.0h65.8v10.8h-65.8zM350.0 64.6h18.8v10.8h-18.8zM350.0 75.2h18.8v10.8h-18.8zM350.0 85.8h56.4v10.8h-56.4zM350.0 96.4h18.8v10.8h-18.8zM350.0 107.0h18.8v10.8h-18.8zM350.0 117.6h65.8v10.8h-65.8zM428.4 54.0h56.4v10.8h-56.4zM428.4 64.6h18.8v10.8h-18.8zM475.4 64.6h18.8v10.8h-18.8zM428.4 75.2h18.8v10.8h-18.8zM475.4 75.2h18.8v10.8h-18.8zM428.4 85.8h56.4v10.8h-56.4zM428.4 96.4h18.8v10.8h-18.8zM456.6 96.4h18.8v10.8h-18.8zM428.4 107.0h18.8v10.8h-18.8zM466.1 107.0h18.8v10.8h-18.8zM428.4 117.6h18.8v10.8h-18.8zM475.4 117.6h18.8v10.8h-18.8z" fill="url(#wordFg)"/>
+    <g clip-path="url(#wordClip)">
+      <rect class="sweep" x="0" y="44" width="110" height="96" fill="url(#sweepGrad)"/>
+    </g>
+
+    <!-- Single-element CLI prompt line (font-safe spacing on every OS) -->
+    <text x="36" y="160" class="mono" font-size="13.2" xml:space="preserve"><tspan fill="#ff5c4a" font-weight="700">&gt; </tspan><tspan fill="#dce4ee" font-weight="600">local llm engine</tspan><tspan fill="#5c6c82"> · </tspan><tspan fill="#9eb0c6">native wmma</tspan><tspan fill="#5c6c82"> · </tspan><tspan fill="#9eb0c6">speculative decode </tspan><tspan class="cursor" fill="#ff5c4a">█</tspan></text>
+
+    <text x="36" y="182" class="mono" font-size="11.3" fill="#707f93">openai &amp; anthropic api · 4-bit nvfp4 / stq · up to 256k context</text>
+
+    <!-- Bottom Speed Telemetry Bar -->
+    <rect x="0" y="202" width="880" height="54" fill="#080b10" opacity="0.94"/>
+    <line x1="0" y1="202.5" x2="880" y2="202.5" stroke="#202936" stroke-width="1"/>
+
+    <!-- Column 1: Qwen4-35B-A3B -->
+    <text x="36" y="221" class="mono" font-size="10.8" fill="#7e8da1" letter-spacing="0.4">QWEN4-35B-A3B</text>
+    <text x="36" y="242" class="mono" xml:space="preserve"><tspan font-size="15.5" font-weight="700" fill="#ff6150">374</tspan><tspan font-size="11.2" fill="#8b98ab"> tok/s</tspan><tspan font-size="11.2" fill="#526075">  ·  </tspan><tspan font-size="13.5" font-weight="600" fill="#d5dfe9">8,182</tspan><tspan font-size="11.2" fill="#7c8b9e"> prompt</tspan></text>
+
+    <line x1="296" y1="213" x2="296" y2="245" stroke="#1b232f" stroke-width="1"/>
+
+    <!-- Column 2: Mistral 5 Nano 95B -->
+    <text x="322" y="221" class="mono" font-size="10.8" fill="#7e8da1" letter-spacing="0.4">MISTRAL 5 NANO 95B</text>
+    <text x="322" y="242" class="mono" xml:space="preserve"><tspan font-size="15.5" font-weight="700" fill="#ff6150">165</tspan><tspan font-size="11.2" fill="#8b98ab"> tok/s</tspan><tspan font-size="11.2" fill="#526075">  ·  </tspan><tspan font-size="13.5" font-weight="600" fill="#d5dfe9">4,662</tspan><tspan font-size="11.2" fill="#7c8b9e"> prompt</tspan></text>
+
+    <line x1="582" y1="213" x2="582" y2="245" stroke="#1b232f" stroke-width="1"/>
+
+    <!-- Column 3: Muse Glimmer 1.5 30B -->
+    <text x="608" y="221" class="mono" font-size="10.8" fill="#7e8da1" letter-spacing="0.4">MUSE GLIMMER 1.5 30B</text>
+    <text x="608" y="242" class="mono" xml:space="preserve"><tspan font-size="15.5" font-weight="700" fill="#ff6150">149</tspan><tspan font-size="11.2" fill="#8b98ab"> tok/s</tspan><tspan font-size="11.2" fill="#526075">  ·  </tspan><tspan font-size="13.5" font-weight="600" fill="#d5dfe9">1,617</tspan><tspan font-size="11.2" fill="#7c8b9e"> prompt</tspan></text>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="0.5" y="0.5" width="879" height="255" rx="11.5" fill="none" stroke="#263040" stroke-width="1"/>
+</svg>
