@@ -102,6 +102,21 @@ class PromptText:
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new
 
+    def may_clip(self, max_new: int, ctx: int) -> bool:
+        """Can the engine still lower the reply cap when it counts this text prompt?"""
+        if not self.clip:
+            return False
+        # At most one token per UTF-8 byte before BPE merges. Use the exact UTF-8 byte length
+        # (cached) so non-ASCII prompts are not over-bounded by 4x.
+        if self.n is not None:
+            upper = self.n
+        else:
+            upper = getattr(self, "_utf8_len", None)
+            if upper is None:
+                upper = len(self.text) if self.text.isascii() else len(self.text.encode("utf-8"))
+                self._utf8_len = upper
+        return upper + CTX_SLACK + max_new > ctx
+
     def settle(self, n: int, max_new: int, ctx: int) -> int:
         """The answer cap for a prompt of `n` tokens counted by the engine, as the engine itself settles a text prompt:
         cut to the room the context leaves when clipping, else a ValueError when it does not fit."""

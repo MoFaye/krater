@@ -74,6 +74,24 @@ class TotalsPaths(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["since"], totals_load_file(path)["since"])
             self.assertGreater(totals_load_file(path)["since"], 946684800)   # not 0, not nan: a real time
 
+    def test_totals_write_file_sanitizes_pricing_and_preserves_none_cache_rates(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.totals.json"
+            totals_write_file(path, {
+                "since": 1000, "requests": 1,
+                "cost_input_per_million": float("nan"),
+                "cost_output_per_million": float("inf"),
+                "cost_cache_write_per_million": None,
+                "cost_cache_hit_per_million": 1 << 2000,
+                "cost_usd": float("nan"),
+            })
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(written["cost_input_per_million"], 0)
+            self.assertEqual(written["cost_output_per_million"], 0)
+            self.assertIsNone(written["cost_cache_write_per_million"])
+            self.assertEqual(written["cost_cache_hit_per_million"], 0)
+            self.assertEqual(written["cost_usd"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

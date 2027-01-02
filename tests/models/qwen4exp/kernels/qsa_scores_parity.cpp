@@ -358,6 +358,87 @@ int main(int argc, char** argv) {
             }
         }
     }
+    {   // prompt BF16 block scores (qsa_block_scores_bf16) vs FP32 reference and microbench
+        if (k::qsa_block_scores_bf16_ready(S_)) {
+            const int64_t mb = 8192;
+            const int max_nq = 4096;
+            std::vector<float> q_bf((size_t) max_nq * IQ * ID);
+            for (auto& x : q_bf) x = nd(rng);
+            float* d_qb = dalloc<float>(q_bf.size());
+            up(d_qb, q_bf);
+            int32_t* d_stb = dalloc<int32_t>((size_t) max_nq * k::kStepCount);
+            float *d_sb = dalloc<float>((size_t) max_nq * mb), *d_sref = dalloc<float>((size_t) 257 * mb);
+            struct BfCase { const char* label; int nq; int nbid_base; };
+            const BfCase bf_cases[] = {
+                {"bf16 1 row, 1025 blocks", 1, 1025},
+                {"bf16 33 rows, 4096 blocks", 33, 4080},
+                {"bf16 257 rows, 8191 blocks", 257, 8000},
+            };
+            for (const BfCase& bc : bf_cases) {
+                std::vector<int32_t> stb((size_t) bc.nq * k::kStepCount, 0);
+                int64_t active = 0;
+                for (int i = 0; i < bc.nq; ++i) {
+                    const int64_t nb = std::min<int64_t>(mb - 1, bc.nbid_base + (i % 64));
+                    const int64_t nkv = nb * R + (i % R);
+                    stb[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+                    stb[i * k::kStepCount + k::kStepNBid] = (int32_t) nb;
+                    stb[i * k::kStepCount + k::kStepWidth] = 1;
+                    active = std::max(active, nb + 1);
+                }
+                up(d_stb, stb);
+                ck(cudaMemset(d_sb, 0, (size_t) bc.nq * mb * 4), "z");
+                ck(cudaMemset(d_sref, 0, (size_t) bc.nq * mb * 4), "z");
+                const bool ran = k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_qb, d_stb, bc.nq, mb, S_, d_sb, st, active);
+                k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_qb, d_stb, bc.nq, mb, S_, d_sref, st, active, false);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto got = down(d_sb, (size_t) bc.nq * mb), ref = down(d_sref, (size_t) bc.nq * mb);
+                double max_abs = 0.0, max_ref = 0.0, d2 = 0.0, r2 = 0.0;
+                uint64_t h = 14695981039346656037ULL;
+                for (int i = 0; i < bc.nq; ++i) {
+                    const int nb = stb[i * k::kStepCount + k::kStepNBid];
+                    for (int b = 0; b <= nb; ++b) {
+                        const float g = got[(size_t) i * mb + b], r = ref[(size_t) i * mb + b];
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &g, 4);
+                        h = (h ^ bits) * 1099511628211ULL;
+                        const double d = (double) g - (double) r;
+                        max_abs = std::max(max_abs, std::fabs(d));
+                        if (b < nb) {
+                            max_ref = std::max(max_ref, std::fabs((double) r));
+                            d2 += d * d;
+                            r2 += (double) r * (double) r;
+                        }
+                    }
+                }
+                const double rel_rms = r2 > 0.0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+                const double rel_max = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+                const bool ok = ran && std::isfinite(max_abs) && rel_rms < 5e-3 && rel_max < 1e-2;
+                g_fail += !ok;
+                std::printf("%-30s vs ref: rel RMS %.3g, worst/max %.3g, hash %016llx  %s\n", bc.label, rel_rms, rel_max,
+                            (unsigned long long) h, ok ? "ok" : "FAIL");
+            }
+            // Prompt microbench: 4096 queries x 4096 blocks (16K ctx) and 2048 queries x 8192 blocks (32K ctx)
+            for (const auto& cfg : std::vector<std::pair<int, int>>{{4096, 4096}, {2048, 8192}}) {
+                const int nq_b = cfg.first, active_b = cfg.second;
+                std::vector<int32_t> stb((size_t) nq_b * k::kStepCount, 0);
+                for (int i = 0; i < nq_b; ++i) {
+                    const int nb = active_b - 1;
+                    stb[i * k::kStepCount + k::kStepNKv] = nb * R + 1;
+                    stb[i * k::kStepCount + k::kStepNBid] = nb;
+                    stb[i * k::kStepCount + k::kStepWidth] = 1;
+                }
+                up(d_stb, stb);
+                const double us = time_us(st, iters, nullptr, 0, [&] {
+                    k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_qb, d_stb, nq_b, mb, S_, d_sb, st, active_b);
+                });
+                std::printf("bench bf16 prompt %4d q x %4d blk: %7.2f us/call\n", nq_b, active_b, us);
+            }
+            ck(cudaFree(d_qb), "free");
+            ck(cudaFree(d_stb), "free");
+            ck(cudaFree(d_sb), "free");
+            ck(cudaFree(d_sref), "free");
+        }
+    }
     std::printf("qsa_scores_parity: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;
 }

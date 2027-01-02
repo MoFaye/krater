@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -622,6 +623,18 @@ public:
     void each_live_ids(bool cvec, F&& f) const {
         for (const auto& e : entries_)
             if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
+    }
+
+    /// Checkpoint prefixes with no pictures, shorter than a parked conversation's live end (which may hold pictures
+    /// after the checkpoint), for the same respell as ConversationStore::each_checkpoint_ids.
+    template <class F>
+    void each_checkpoint_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_) {
+            if (e.cvec != cvec || e.live.ids.empty()) continue;
+            for (const auto& c : e.checkpoints)
+                if (c.imgs.empty() && !c.ids.empty() && c.ids.size() < e.live.ids.size())
+                    f(std::span<const int32_t>(c.ids));
+        }
     }
 
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the

@@ -4,12 +4,17 @@
 // a checksum of all outputs, so two builds compare by it.
 //
 //     build/hc_fp8_mix_parity
+//     build/hc_fp8_mix_parity --graph   compare one-token graph replay with eager execution
+//     build/hc_fp8_mix_parity bench     times a read by window width, over 80 copies in turn so that none is in the L2
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
 #include <basalt/gpu/runtime.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -38,7 +43,8 @@ struct Out {
 };
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool graph_test = argc == 2 && std::strcmp(argv[1], "--graph") == 0;
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
@@ -81,7 +87,47 @@ int main() {
     cudaMalloc(&d_mixed, (size_t) TM * H * 4);
     cudaMalloc(&d_io, (size_t) TM * S * 4);
 
-    auto run = [&](int T, int mode, bool inject) {
+    if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {
+        constexpr int M = 80, LOOPS = 12;   // a model's reads: two a layer
+        uint16_t *wd[M], *wu[M];
+        void* xq = nullptr;
+        cudaMalloc(&xq, (size_t) TM * (H / 32) * 36);
+        for (int i = 0; i < M; ++i) {
+            uint8_t *c0 = nullptr, *c1 = nullptr;
+            cudaMalloc(&c0, dc.size());
+            cudaMalloc(&c1, uc.size());
+            cudaMemcpy(c0, d_dc, dc.size(), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(c1, d_uc, uc.size(), cudaMemcpyDeviceToDevice);
+            cudaMalloc(&wd[i], 256);
+            cudaMalloc(&wu[i], 256);
+            K::hc_fp8_mix_register(wd[i], c0, d_ds);
+            K::hc_fp8_mix_register(wu[i], c1, d_us);
+        }
+        for (int w = -4; w <= TM; ++w) {   // the first widths warm the card up
+            const int T = w < 1 ? TM : w;
+            std::vector<double> us;
+            for (int l = 0; l < LOOPS; ++l) {
+                cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < M; ++i) {
+                    K::HcFusedArgs a;
+                    a.T = T; a.n_embd = H; a.R = d_R; a.R_out = d_Ro; a.apply = true; a.inj_prev = d_inj;
+                    if (i & 1) a.bo_prev = d_bo;
+                    else { a.c_parts = d_parts; a.c_w = d_cw; a.c_shared = d_sh; a.c_k = CK; }
+                    a.w_norm = d_gain; a.w_down = wd[i]; a.w_up = wu[i]; a.w_inject = d_wi; a.inject_out = d_io;
+                    a.mixed = d_mixed; a.xq = xq;
+                    if (!K::hc_fp8_mix_read(a, nullptr)) return 1;
+                }
+                cudaDeviceSynchronize();
+                us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / M);
+            }
+            std::sort(us.begin(), us.end());
+            if (w >= 1) std::printf("bench: %d tokens %.2f us a read (best %.2f)\n", T, us[us.size() / 2], us[0]);
+        }
+        return 0;
+    }
+
+    auto run = [&](int T, int mode, bool inject, bool replay = false) {
         K::HcFusedArgs a;
         a.T = T;
         a.n_embd = H;
@@ -103,7 +149,30 @@ int main() {
         cudaMemset(d_Ro, 0, (size_t) TM * KT * 4);
         cudaMemset(d_mixed, 0, (size_t) TM * H * 4);
         cudaMemset(d_io, 0, (size_t) TM * S * 4);
-        if (!K::hc_fp8_mix_read(a, nullptr)) {
+        if (replay) {
+            // A decode graph repeats the same one-token read across layers. Each read must
+            // finish without assuming that all its workgroups can be resident together.
+            auto check = [](cudaError_t e) {
+                if (e == cudaSuccess) return;
+                std::printf("hc_fp8_mix_parity: graph replay: %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            };
+            check(cudaDeviceSynchronize());   // finish clearing the outputs on the default stream
+            cudaStream_t stream;
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int i = 0; i < 80; ++i)
+                if (!K::hc_fp8_mix_read(a, stream)) std::exit(1);
+            check(cudaStreamEndCapture(stream, &graph));
+            check(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+            for (int i = 0; i < 1024; ++i) check(cudaGraphLaunch(exec, stream));
+            check(cudaStreamSynchronize(stream));
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(graph));
+            check(cudaStreamDestroy(stream));
+        } else if (!K::hc_fp8_mix_read(a, nullptr)) {
             std::printf("hc_fp8_mix_parity: no copy\n");
             std::exit(1);
         }
@@ -125,6 +194,17 @@ int main() {
             sum = (sum ^ u) * 1099511628211ull;
         }
     };
+    if (graph_test) {
+        const Out eager = run(1, 2, true), replay = run(1, 2, true, true);
+        if (std::memcmp(eager.r.data(), replay.r.data(), KT * sizeof(float)) ||
+            std::memcmp(eager.mixed.data(), replay.mixed.data(), H * sizeof(float)) ||
+            std::memcmp(eager.inj.data(), replay.inj.data(), S * sizeof(float))) {
+            std::printf("hc_fp8_mix_parity: one-token graph differs from eager execution\n");
+            return 1;
+        }
+        std::printf("hc_fp8_mix_parity: one-token graph matches eager execution\n");
+        return 0;
+    }
     int bad = 0;
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
