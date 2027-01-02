@@ -33,5 +33,13 @@ constexpr int kMaxSegs = 10;   // a drafter's K and V for each of its five layer
 
 /// Up to kMaxSegs matrices of the same K over the same x (BF16 [T][K]) in one launch, each its own row tiles.
 void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream);
+/// gfx11: the same projection on the int8 matrix instruction, for up to eight tokens (q8_draft_gfx11.cuh).  dq_takes: the
+/// shapes it has.  dq_row_scales rewrites a matrix' planes in place so a row's groups share one scale
+/// (they stay valid Q8 planes); dq_quant makes the activations' int8 form (dq_bytes of it); dq_run needs both.
+bool dq_takes(int64_t K, int64_t rows);
+void dq_row_scales(void* planes, int64_t rows, int64_t K, void* stream);
+inline int64_t dq_bytes(int64_t K, int T) { return K * T + K * T / 16; }
+void dq_quant(const uint16_t* x, int64_t K, int T, void* q, void* stream);
+void dq_run(const Seg* segs, int n, int64_t K, const void* q, int T, void* stream);
 
 }  // namespace basalt::kernels::q8mma

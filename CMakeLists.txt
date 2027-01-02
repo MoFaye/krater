@@ -465,6 +465,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  add_executable(qwen4exp_dflash2_proposal_test tests/models/qwen4exp/dflash2_proposal_test.cpp)
+  target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
   add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1281,7 +1285,7 @@ set(_basalt_kernel_cu_srcs
 basalt_mark_hip_sources(${_basalt_kernel_cu_srcs})
 add_library(kernels STATIC ${_basalt_kernel_cu_srcs} src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
-set(_basalt_kernels_tile_cu_srcs src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
+set(_basalt_kernels_tile_cu_srcs src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu src/kernels/cuda/draft_mix.cu)
 basalt_mark_hip_sources(${_basalt_kernels_tile_cu_srcs})
 add_library(kernels_tile STATIC ${_basalt_kernels_tile_cu_srcs})
 if(BASALT_BACKEND STREQUAL "CUDA")
@@ -1525,6 +1529,12 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
             src/program/serve/session_engine.cpp
+            src/program/serve/session_park.cpp
+            src/program/serve/session_pool.cpp
+            src/program/serve/session_request.cpp
+            src/program/serve/session_request_read.cpp
+            src/program/serve/session_swap.cpp
+            src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -2178,6 +2188,11 @@ add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity
 target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+add_executable(hc_prompt_f8_parity tests/models/qwen4exp/kernels/hc_prompt_f8_parity.cpp)
+target_include_directories(hc_prompt_f8_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_prompt_f8_parity PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels fp8_tma ${_gpu_runtime_target})
+basalt_gpu_test(NAME hc_prompt_f8_parity COMMAND hc_prompt_f8_parity)
+set_tests_properties(hc_prompt_f8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 # the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
 # synthetic, no model; --bench adds timings)
 add_executable(hc_fp8_mix_ref_parity tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu)
@@ -3540,10 +3555,25 @@ if(BUILD_TESTING)
   endif()
 
   if(BASALT_BACKEND STREQUAL "HIP" AND BASALT_MODEL_QWEN4EXP)
+    basalt_mark_hip_sources(tests/kernels/hip_fp8_pair_parity.cu)
+    add_executable(hip_fp8_pair_parity tests/kernels/hip_fp8_pair_parity.cu)
+    target_include_directories(hip_fp8_pair_parity PRIVATE include)
+    target_link_libraries(hip_fp8_pair_parity PRIVATE fp8_tma ${_gpu_runtime_target})
+    basalt_gpu_test(NAME hip_fp8_pair_parity COMMAND hip_fp8_pair_parity)
+    set_tests_properties(hip_fp8_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+    add_executable(hc_prompt_f8_parity tests/models/qwen4exp/kernels/hc_prompt_f8_parity.cpp)
+    target_include_directories(hc_prompt_f8_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(hc_prompt_f8_parity PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels fp8_tma ${_gpu_runtime_target})
+    basalt_gpu_test(NAME hc_prompt_f8_parity COMMAND hc_prompt_f8_parity)
+    set_tests_properties(hc_prompt_f8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+    basalt_gpu_test(NAME hc_fp8_mix_graph COMMAND hc_fp8_mix_parity --graph)
+    set_tests_properties(hc_fp8_mix_graph PROPERTIES TIMEOUT 60)
 
     add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
@@ -3575,6 +3605,12 @@ if(BUILD_TESTING)
     target_link_libraries(nvfp4_short_prefill_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME nvfp4_short_prefill_parity COMMAND nvfp4_short_prefill_parity)
     set_tests_properties(nvfp4_short_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+    add_executable(window_moe_parity tests/models/qwen4exp/kernels/window_moe_parity.cpp)
+    target_include_directories(window_moe_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(window_moe_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME window_moe_parity COMMAND window_moe_parity)
+    set_tests_properties(window_moe_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
     add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
     target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
@@ -3701,6 +3737,18 @@ if(BUILD_TESTING)
     target_include_directories(head_topk_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(head_topk_parity PRIVATE model_qwen4exp_kernels kernels_tile ${_gpu_runtime_target})
     basalt_gpu_test(NAME head_topk_parity COMMAND head_topk_parity)
+
+    add_executable(draft_mix_parity tests/kernels/draft_mix_parity.cpp)
+    target_include_directories(draft_mix_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(draft_mix_parity PRIVATE kernels_tile window_gemm kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME draft_mix_parity COMMAND draft_mix_parity)
+    set_tests_properties(draft_mix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+    add_executable(q8_draft_parity tests/kernels/q8_draft_parity.cpp)
+    target_include_directories(q8_draft_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(q8_draft_parity PRIVATE kernels_tile kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME q8_draft_parity COMMAND q8_draft_parity)
+    set_tests_properties(q8_draft_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
     add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
     target_include_directories(q80_screen_parity PRIVATE ${_gpu_include_directories})

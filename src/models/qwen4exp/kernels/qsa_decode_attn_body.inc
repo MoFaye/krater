@@ -292,9 +292,17 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
 
 }  // namespace
 
+bool turns_back() {
+#if defined(BASALT_BACKEND_HIP) && Q4_GFX11_MOE
+    return (qsa_g11_on() & 2) != 0;
+#else
+    return false;
+#endif
+}
+
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                           const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr) {
+                           const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr, bool rot = false) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
@@ -313,6 +321,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+    if (rot && !turns_back()) {
+        basalt::log::error("basalt", "qsa_decode_attn_batch: no merge that turns a rotated output back");
+        std::exit(1);
+    }
 #if defined(BASALT_BACKEND_HIP) && Q4_GFX11_MOE
     const int g11 = qsa_g11_on();
     const bool g11_c = (g11 & 1) != 0 && (kv_mode == 1 || kv_mode == 4);
@@ -343,9 +355,12 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
 #if defined(BASALT_BACKEND_HIP) && Q4_GFX11_MOE
-    if ((g11 & 2) != 0)
-        qsa_g11_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn,
-                                                                                        stride, q_full, attn_gated, xq);
+    if (rot)   // the caller asked qsa_decode_attn_turns_back()
+        qsa_g11_merge_kernel<true><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn,
+                                                                                             stride, q_full, attn_gated, xq);
+    else if ((g11 & 2) != 0)
+        qsa_g11_merge_kernel<false><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn,
+                                                                                              stride, q_full, attn_gated, xq);
     else
 #endif
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,

@@ -555,6 +555,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             }
             ar_forced_ = diagnostics().zero_doorbell;
             all_resident_ = all_ok || ar_forced_;
+            if (!all_ok) {   // for the engine log and standalone runs; the server window shows only server.py's note
+                int64_t off = 0;
+                for (int64_t i = lb_ * g.n_expert; i < le_ * g.n_expert; ++i) off += hits.h_res[i] < 0;
+                basalt::log::warn("basalt verify", "%lld of %lld experts are not in VRAM, which may reduce generation speed. Close other programs that use the GPU, then reload the model",
+                                  (long long) off, (long long) ((le_ - lb_) * g.n_expert));
+            }
         }
     }
     device_plan_ = false;

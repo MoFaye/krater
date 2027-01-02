@@ -488,6 +488,9 @@ __device__ __forceinline__ uint16_t um_e4m3_to_f16_bits(uint8_t b) {
     return static_cast<uint16_t>(s | kSub[em]);
 }
 __device__ __forceinline__ void um_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
+#if defined(BASALT_HIP_GFX11)
+    basalt::kernels::gfx11::unpack_e4m3(v, dst);
+#else
     const uint32_t w[4] = {v.x, v.y, v.z, v.w};
     uint32_t out[8];
 #pragma unroll
@@ -502,6 +505,7 @@ __device__ __forceinline__ void um_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
     }
     *reinterpret_cast<uint4*>(dst)     = make_uint4(out[0], out[1], out[2], out[3]);
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(out[4], out[5], out[6], out[7]);
+#endif
 }
 #endif
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
@@ -1095,10 +1099,8 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             uint32_t o[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const __nv_fp8x2_storage_t lo2 = __nv_cvt_float2_to_fp8x2(
-                    make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
-                const __nv_fp8x2_storage_t hi2 = __nv_cvt_float2_to_fp8x2(
-                    make_float2(v[p][h * 4 + 2] * inv, v[p][h * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+                const auto lo2 = basalt::kernels::gfx11::pack_e4m3(make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv));
+                const auto hi2 = basalt::kernels::gfx11::pack_e4m3(make_float2(v[p][h * 4 + 2] * inv, v[p][h * 4 + 3] * inv));
                 o[h] = (uint32_t) lo2 | ((uint32_t) hi2 << 16);
             }
             *reinterpret_cast<uint2*>(xq + t * D + (int64_t) c * N + i * 8) = make_uint2(o[0], o[1]);

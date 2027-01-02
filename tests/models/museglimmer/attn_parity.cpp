@@ -128,6 +128,31 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    // Also verify attn_prompt_g11 (single-strip and forced multi-strip) on gfx11 when available.
+    {
+        const size_t big_room = 32u * 1024 * 1024;
+        const size_t meta_bytes = (((size_t) rows * H * 8) + 255) & ~(size_t) 255;
+        const size_t strip_room = meta_bytes + 128u * 1024;
+        void* droom = nullptr;
+        ck(cudaMalloc(&droom, big_room));
+        for (size_t rb : {big_room, strip_room}) {
+            ck(cudaMemset(dout, 0, q.size() * 4));
+            if (!mg::attn_prompt_g11(a, rows, droom, rb, nullptr)) continue;
+            ck(cudaDeviceSynchronize());
+            ck(cudaMemcpy(again.data(), dout, again.size() * 4, cudaMemcpyDeviceToHost));
+            double g_max = 0, g_sq = 0, g_ref = 0;
+            for (size_t idx = 0; idx < out.size(); ++idx) {
+                const double e = std::fabs((double) again[idx] - (double) out[idx]);
+                g_max = std::max(g_max, e);
+                g_sq += e * e;
+                g_ref += (double) out[idx] * (double) out[idx];
+            }
+            const double g_rel = std::sqrt(g_sq / std::max(g_ref, 1e-300));
+            std::printf("  g11 (%s, room %zu KiB): max diff %.3g, rel rms %.3g\n", name, rb / 1024, g_max, g_rel);
+            check(g_rel < 2e-3 && g_max < 2e-2, rb == big_room ? "g11 single-strip matches attn_prompt" : "g11 multi-strip matches attn_prompt");
+        }
+        cudaFree(droom);
+    }
     // Recompute the last position alone with the same prefix and ring contents.
     const size_t at = (size_t) (rows - 1) * H * HD;
     a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
