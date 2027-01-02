@@ -127,6 +127,8 @@ private:
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    /// What the buffers of `rows` rows take less than work_bytes(): planes never live together share their bytes.
+    uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
