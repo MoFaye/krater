@@ -12,9 +12,16 @@
 //   - a zero token gives zero rows, and nothing is written past the last row;
 //   - a token's H and output rows are the same bits under a second routing that moves its rows to other blocks,
 //     neighbours and batches.
+// Where fp4::x16_fits holds (gfx11), fp4::run_batch_x16 runs the same edges on FP16 tokens, every row checked:
+//   - h (FP16 times a power of two a row) against the double SwiGLU of the double products on the same FP16 tokens;
+//   - the BF16 output against the double down product of the GPU's own h, and against the whole expert in double;
+//   - its error against the whole expert in double is below run_batch's, which rounds the activations to FP4;
+//   - zero rows, rows past the last, the second routing bitwise; tokens past the kernel's FP16 range stay finite.
 // The read's routing (16739 tokens, top 8, uneven expert load) is checked on sampled rows.  `hash` lines give an FNV-1a
-// hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer.  Exit 77 without a GPU.
+// hash of each case's H and output for comparing builds.  --bench: that routing timed, us a layer, both kernels.
+// --x16: the x16 checks alone (the HIP build: the other checks are of the TMA kernels' block plan and FP4 rounding)  Exit 77 without a GPU.
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 
 #include <cuda_runtime.h>
@@ -565,10 +572,242 @@ void check_moved(const Routing& A, const Run& ra, const Routing& B, const Run& r
                 bad ? "FAIL" : "ok");
 }
 
+// ---- fp4::run_batch_x16: FP16 tokens, no activation rounding
+constexpr int HUGE_TOKEN = 5;   // its gate and up rows pass FP16's range and are held at its end: only finite is asked
+
+// The FP16 tokens of the x16 checks: make_tokens' rows within the range the products keep, token 4 small, token 5 huge
+std::vector<uint16_t> x16_tokens(std::vector<float> x, int T) {
+    for (int c = 0; c < N; ++c) {
+        x[(size_t) 3 * N + (size_t) c] *= 1e-2f;
+        x[(size_t) 4 * N + (size_t) c] *= 1e-3f;
+        x[(size_t) HUGE_TOKEN * N + (size_t) c] = std::copysign(6e4f, x[(size_t) HUGE_TOKEN * N + (size_t) c]);
+    }
+    std::vector<uint16_t> h((size_t) T * N);
+    for (size_t i = 0; i < h.size(); ++i)
+        h[i] = basalt::kernels::f16_from_f32(std::min(std::max(x[i], -65504.0f), 65504.0f));
+    return h;
+}
+
+struct RunX16 {
+    std::vector<uint16_t> gu, out;   // [rows][2 FF]: h in the first half; [rows][N] BF16
+    std::vector<float> scale;        // a row's power of two
+    bool guard_ok = true;
+    float us = 0.0f;
+};
+RunX16 run_x16(const Routing& R, const Dev& x, const Dev& blobs, int reps = 0) {
+    const int64_t rows = R.rows();
+    Dev bounds(((size_t) E + 1) * 4), ids((size_t) rows * 4), tile_off(((size_t) E + 1) * 4), blk_off(((size_t) E + 1) * 4);
+    Dev gu((size_t) (rows + GUARD) * 2 * FF * 2), scale((size_t) (rows + GUARD) * 4), out((size_t) (rows + GUARD) * N * 2);
+    up(bounds, R.bounds);
+    up(ids, R.ids);
+    ck(cudaMemset(gu.p, 0xA5, (size_t) (rows + GUARD) * 2 * FF * 2), "memset gu");
+    ck(cudaMemset(scale.p, 0xA5, (size_t) (rows + GUARD) * 4), "memset scale");
+    ck(cudaMemset(out.p, 0xA5, (size_t) (rows + GUARD) * N * 2), "memset out");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    auto layer = [&] {
+        fp4::plan_blocks(bounds.as<int32_t>(), E, tile_off.as<int32_t>(), blk_off.as<int32_t>(), s);
+        int e0 = 0;
+        for (const int n : R.batches) {
+            fp4::Batch b;
+            b.n = n;
+            for (int i = 0; i < n; ++i) b.blob[i] = blobs.as<uint8_t>() + (size_t) (e0 + i) * STRIDE;
+            b.bounds = bounds.as<int32_t>() + e0;
+            b.tile_off = tile_off.as<int32_t>() + e0;
+            b.blk_off = blk_off.as<int32_t>() + e0;
+            b.ids = ids.as<int32_t>();
+            b.tokens = R.T;
+            b.total_rows = rows;
+            b.down_off = DOWN_OFF;
+            b.tail_off = TAIL_OFF;
+            b.n_embd = N;
+            b.ff = FF;
+            b.dm16 = out.as<uint16_t>();
+            if (!fp4::run_batch_x16(b, x.as<uint16_t>(), gu.as<uint16_t>(), scale.as<float>(), s)) {
+                std::printf("FAIL: run_batch_x16 refused a batch of %d experts\n", n);
+                std::exit(1);
+            }
+            e0 += n;
+        }
+    };
+    RunX16 r;
+    layer();
+    ck(cudaStreamSynchronize(s), "x16 layer");
+    if (reps > 0) {
+        for (int w = 0; w < 2; ++w) layer();
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "event");
+        ck(cudaEventCreate(&e1), "event");
+        ck(cudaEventRecord(e0, s), "record");
+        for (int i = 0; i < reps; ++i) layer();
+        ck(cudaEventRecord(e1, s), "record");
+        ck(cudaEventSynchronize(e1), "timed layers");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+        r.us = 1e3f * ms / (float) reps;
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    ck(cudaStreamDestroy(s), "stream");
+    r.gu = down<uint16_t>(gu, (size_t) (rows + GUARD) * 2 * FF);
+    r.out = down<uint16_t>(out, (size_t) (rows + GUARD) * N);
+    r.scale = down<float>(scale, (size_t) (rows + GUARD));
+    for (size_t i = (size_t) rows * 2 * FF; i < r.gu.size(); ++i) r.guard_ok = r.guard_ok && r.gu[i] == 0xA5A5u;
+    for (size_t i = (size_t) rows * N; i < r.out.size(); ++i) r.guard_ok = r.guard_ok && r.out[i] == 0xA5A5u;
+    for (size_t i = (size_t) rows; i < r.scale.size(); ++i) {
+        uint32_t u;
+        std::memcpy(&u, &r.scale[i], 4);
+        r.guard_ok = r.guard_ok && u == 0xA5A5A5A5u;
+    }
+    return r;
+}
+
+// Every row of R against double references; `fp4_out`: run_batch's BF16 rows for the same tokens and routing
+void check_x16(const Routing& R, const std::vector<uint16_t>& x, const std::vector<uint8_t>& blobs, const RunX16& r,
+               const std::vector<uint16_t>& fp4_out) {
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    std::atomic<int64_t> checked{0}, bad_h{0}, bad_d{0}, bad_e{0}, bad_z{0}, bad_f{0};
+    std::mutex mu;
+    double worst_h = 0, worst_d = 0, worst_e = 0, sum_x16 = 0, sum_fp4 = 0;
+    parallel(E, [&](int e) {
+        const int32_t r0 = R.bounds[(size_t) e], r1 = R.bounds[(size_t) e + 1];
+        if (r1 == r0) return;
+        const uint8_t* blob = blobs.data() + (size_t) e * STRIDE;
+        std::vector<float> wgu((size_t) 2 * FF * N), wd((size_t) N * FF);
+        for (int o = 0; o < 2 * FF; ++o) tr->to_float(blob + (size_t) o * GU_ROW, wgu.data() + (size_t) o * N, N);
+        for (int o = 0; o < N; ++o) tr->to_float(blob + DOWN_OFF + (size_t) o * D_ROW, wd.data() + (size_t) o * FF, FF);
+        float tail[4];
+        std::memcpy(tail, blob + TAIL_OFF, 16);
+        std::vector<double> xd((size_t) N), ref((size_t) FF), h((size_t) FF);
+        double wh = 0, wdn = 0, we = 0, sx = 0, sf = 0;
+        int64_t n_sum = 0;
+        for (int32_t row = r0; row < r1; ++row) {
+            const int32_t tok = R.ids[(size_t) row];
+            const uint16_t* out = r.out.data() + (size_t) row * N;
+            bool finite = std::isfinite(r.scale[(size_t) row]), zero = true;
+            for (int f = 0; f < FF; ++f) {
+                h[(size_t) f] = (double) basalt::kernels::f32_from_f16(r.gu[(size_t) row * 2 * FF + (size_t) f]) * r.scale[(size_t) row];
+                finite = finite && std::isfinite(h[(size_t) f]);
+                zero = zero && h[(size_t) f] == 0.0;
+            }
+            for (int n = 0; n < N; ++n) {
+                finite = finite && std::isfinite(bf16(out[n]));
+                zero = zero && bf16(out[n]) == 0.0f;
+            }
+            ++checked;
+            if (!finite && bad_f.fetch_add(1) == 0) fail("x16: a non-finite value in row " + std::to_string(row));
+            if (tok == 0 && !zero && bad_z.fetch_add(1) == 0) fail("x16: the zero token's row " + std::to_string(row) + " is not zero");
+            if (tok == 0 || tok == HUGE_TOKEN || !finite) continue;
+            for (int k = 0; k < N; ++k) xd[(size_t) k] = basalt::kernels::f32_from_f16(x[(size_t) tok * N + (size_t) k]);
+            double hmax = 0;
+            for (int f = 0; f < FF; ++f) {
+                const float *wg = wgu.data() + (size_t) f * N, *wu = wgu.data() + (size_t) (FF + f) * N;
+                double ag = 0, au = 0;
+                for (int k = 0; k < N; ++k) {
+                    ag += (double) wg[k] * xd[(size_t) k];
+                    au += (double) wu[k] * xd[(size_t) k];
+                }
+                const double gd = ag * tail[0], ud = au * tail[1];
+                ref[(size_t) f] = tail[2] * ud * gd / (1.0 + std::exp(-gd));
+                hmax = std::max(hmax, std::fabs(ref[(size_t) f]));
+            }
+            bool hok = true;
+            for (int f = 0; f < FF; ++f) {   // three FP16 roundings of 2^-11 and what they move in silu's tail
+                const double d = std::fabs(h[(size_t) f] - ref[(size_t) f]);
+                hok = hok && d <= 2e-3 * std::fabs(ref[(size_t) f]) + 1e-3 * hmax;
+                if (hmax > 0) wh = std::max(wh, d / hmax);
+            }
+            if (!hok && bad_h.fetch_add(1) == 0)
+                fail("x16: h row " + std::to_string(row) + " (expert " + std::to_string(e) + ") off its reference");
+            std::vector<double> own((size_t) N), all((size_t) N);
+            double dmax = 0, q2 = 0, e2 = 0, f2 = 0;
+            for (int n = 0; n < N; ++n) {
+                const float* w = wd.data() + (size_t) n * FF;
+                double a = 0, b = 0;
+                for (int f = 0; f < FF; ++f) {
+                    a += (double) w[f] * h[(size_t) f];
+                    b += (double) w[f] * ref[(size_t) f];
+                }
+                own[(size_t) n] = a;
+                all[(size_t) n] = b;
+                dmax = std::max(dmax, std::fabs(a));
+                q2 += b * b;
+            }
+            bool dok = true;
+            for (int n = 0; n < N; ++n) {
+                const double v = bf16(out[n]), d = std::fabs(v - own[(size_t) n]);
+                dok = dok && d <= (0.00390625 + 1e-5) * std::fabs(own[(size_t) n]) + 1e-5 * dmax;
+                if (dmax > 0) wdn = std::max(wdn, d / dmax);
+                const double ex = v - all[(size_t) n], ef = bf16(fp4_out[(size_t) row * N + (size_t) n]) - all[(size_t) n];
+                e2 += ex * ex;
+                f2 += ef * ef;
+            }
+            if (!dok && bad_d.fetch_add(1) == 0)
+                fail("x16: output row " + std::to_string(row) + " (expert " + std::to_string(e) + ") off the product of its h");
+            if (q2 > 0) {
+                const double rel = std::sqrt(e2 / q2);
+                we = std::max(we, rel);
+                sx += e2 / q2;
+                sf += f2 / q2;
+                ++n_sum;
+                if (rel > 4e-3 && bad_e.fetch_add(1) == 0)
+                    fail("x16: output row " + std::to_string(row) + " (expert " + std::to_string(e) + ") off the whole expert in double");
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        worst_h = std::max(worst_h, wh);
+        worst_d = std::max(worst_d, wdn);
+        worst_e = std::max(worst_e, we);
+        sum_x16 += sx;
+        sum_fp4 += sf;
+    });
+    const double rows = (double) std::max<int64_t>(1, checked.load());
+    const double rx = std::sqrt(sum_x16 / rows), rf = std::sqrt(sum_fp4 / rows);
+    if (!(rx < rf)) fail("x16: no closer to the whole expert in double than run_batch");
+    if (!r.guard_ok) fail("x16: a write past the last row");
+    const bool ok = !bad_h && !bad_d && !bad_e && !bad_z && !bad_f && r.guard_ok && rx < rf;
+    std::printf("  x16: %lld rows: h worst |d| / row max %.2e; output on its h %.2e; whole expert rel RMS worst row %.2e, "
+                "all rows %.2e (run_batch %.2e) -> %s\n", (long long) checked.load(), worst_h, worst_d, worst_e, rx, rf,
+                ok ? "ok" : "FAIL");
+}
+
+void check_x16_moved(const Routing& A, const RunX16& ra, const Routing& B, const RunX16& rb) {
+    int64_t n = 0, bad = 0;
+    for (int e = 0; e < E; ++e) {
+        std::vector<int32_t> at((size_t) A.T, -1);
+        for (int32_t row = B.bounds[(size_t) e]; row < B.bounds[(size_t) e + 1]; ++row) at[(size_t) B.ids[(size_t) row]] = row;
+        for (int32_t row = A.bounds[(size_t) e]; row < A.bounds[(size_t) e + 1]; ++row, ++n) {
+            const int32_t o = at[(size_t) A.ids[(size_t) row]];
+            const bool same = o >= 0 && same_bits(ra.scale[(size_t) row], rb.scale[(size_t) o]) &&
+                              std::memcmp(&ra.gu[(size_t) row * 2 * FF], &rb.gu[(size_t) o * 2 * FF], FF * 2) == 0 &&
+                              std::memcmp(&ra.out[(size_t) row * N], &rb.out[(size_t) o * N], N * 2) == 0;
+            if (!same && bad++ == 0) fail("x16 moved: expert " + std::to_string(e) + " row " + std::to_string(row) + " differs under the second routing");
+        }
+    }
+    std::printf("  x16 moved: %lld rows in other blocks, neighbours and batches, h and output bitwise -> %s\n", (long long) n,
+                bad ? "FAIL" : "ok");
+}
+
 void print_hash(const char* name, const Run& r) {
     const uint64_t out = r.out16.empty() ? fnv(r.out32.data(), r.out32.size() * 4) : fnv(r.out16.data(), r.out16.size() * 2);
     std::printf("hash %s H %016llx out %016llx\n", name, (unsigned long long) fnv(r.h.data(), r.h.size() * 2),
                 (unsigned long long) out);
+}
+
+// The x16 checks on the edge routings (FP4's own run on the same tokens is the error to beat)
+void x16_checks(const Routing& ea, const Routing& eb, const std::vector<float>& xe, const std::vector<uint8_t>& blobs,
+                const Dev& dblobs) {
+    const std::vector<uint16_t> xh = x16_tokens(xe, ea.T);
+    std::vector<float> xf(xh.size());
+    for (size_t i = 0; i < xf.size(); ++i) xf[i] = basalt::kernels::f32_from_f16(xh[i]);
+    Dev dxh(xh.size() * 2), dxf(xf.size() * 4);
+    up(dxh, xh);
+    up(dxf, xf);
+    const RunX16 xa = run_x16(ea, dxh, dblobs), xb = run_x16(eb, dxh, dblobs);
+    check_x16(ea, xh, blobs, xa, run_layer(ea, dxf, dblobs, true).out16);
+    check_x16_moved(ea, xa, eb, xb);
+    const size_t rows = (size_t) ea.rows();
+    std::printf("hash x16 out %016llx\n", (unsigned long long) fnv(xa.out.data(), rows * N * 2));
 }
 
 }  // namespace
@@ -577,6 +816,11 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const bool x16_only = argc > 1 && std::strcmp(argv[1], "--x16") == 0;
+    if (x16_only && !fp4::x16_fits(N, FF)) {
+        std::printf("x16: not on this device, skipped\n");
+        return 77;
+    }
     if (!fp4::tma_fits(N, FF)) {
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);
         return 1;
@@ -597,6 +841,12 @@ int main(int argc, char** argv) {
         print_hash("read", r);
         std::printf("bench: run_batch, %d tokens x top %d over %d experts (%lld rows, %d batches), BF16 output: %.1f us a layer\n",
                     TR, TOPK, E, (long long) read.rows(), (int) read.batches.size(), r.us);
+        if (fp4::x16_fits(N, FF)) {
+            const std::vector<uint16_t> xh = x16_tokens(xr, TR);
+            Dev dxh(xh.size() * 2);
+            up(dxh, xh);
+            std::printf("bench: run_batch_x16, the same routing: %.1f us a layer\n", run_x16(read, dxh, dblobs, 20).us);
+        }
         return 0;
     }
 
@@ -608,6 +858,11 @@ int main(int argc, char** argv) {
     const auto lists = edge_lists(TE, rng);
     const Routing ea = from_lists(TE, lists, {fp4::kMaxBatch, E - fp4::kMaxBatch});
     const Routing eb = from_lists(TE, moved(lists), {37, fp4::kMaxBatch, E - 37 - fp4::kMaxBatch});
+    if (x16_only) {
+        x16_checks(ea, eb, xe, blobs, dblobs);
+        std::printf(failures ? "moe_fp4_tma_test: %d failures\n" : "moe_fp4_tma_test: x16 ok\n", failures);
+        return failures ? 1 : 0;
+    }
     const Run a16 = run_layer(ea, dxe, dblobs, true), a32 = run_layer(ea, dxe, dblobs, false);
     check_plan("edges", ea, a16);
     const std::vector<A4> te = check_tokens("edges", ea, xe, a16);
@@ -619,6 +874,7 @@ int main(int argc, char** argv) {
     check_moved(ea, a16, eb, b16);
     print_hash("edges", a16);
     print_hash("edges-fp32", a32);
+    if (fp4::x16_fits(N, FF)) x16_checks(ea, eb, xe, blobs, dblobs);
 
     std::printf("read: %d tokens x top %d, %lld rows, batches of 128 + 128, sampled rows\n", TR, TOPK, (long long) read.rows());
     const Run r16 = run_layer(read, dxr, dblobs, true);

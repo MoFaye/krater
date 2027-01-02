@@ -13,6 +13,10 @@
 //      NVFP4 rotate q, the warp kernel on the rotated copy, rotate the output back, `gate_attn` - and for NVFP4
 //      both sides are timed;
 //   5. int8: the union prompt kernel reads a group stored with an inf scale as zero - every output value finite;
+//   6. NVFP4 on gfx11, Qwen4-35B-A3B's 16 query heads: the gated union kernel (`qsa_prompt_attn_union`) against the
+//      gated warp kernel it replaces and an FP64 reference (rotate q, attend, rotate back, gate), at a full chunk, one that ends inside a tile of eight queries, and the shortest it takes; the same bits on a second run
+//      and in a batch cut at a multiple of eight, the same bound cut elsewhere; nothing
+//      written past the last query; 159 queries are refused. Both are timed;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
 // new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
@@ -22,12 +26,13 @@
 // any non-finite value fails the case. The self-test hook below (BASALT_PARITY_MUTATE_NAN_Q) poisons one query's
 // input so the kernels produce NaN on purpose: the case must FAIL, where the max() comparisons alone would pass
 // it (both sides NaN, every difference NaN, memcmp sees identical bits).
-// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5] [--nvfp4: the NVFP4 cases alone]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
 
@@ -66,6 +71,18 @@ uint64_t fnv1a(const void* p, size_t bytes) {
         h *= 0x100000001b3ull;
     }
     return h;
+}
+
+// the orthonormal Walsh-Hadamard transform of 256 values (fwht256_cuda's), in double
+void fwht256(double* x) {
+    for (int h = 1; h < 256; h *= 2)
+        for (int i = 0; i < 256; i += 2 * h)
+            for (int j = i; j < i + h; ++j) {
+                const double a = x[j], b = x[j + h];
+                x[j] = a + b;
+                x[j + h] = a - b;
+            }
+    for (int i = 0; i < 256; ++i) x[i] /= 16.0;
 }
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {
@@ -421,6 +438,174 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         cudaFree(d_union);
         cudaFree(d_uscratch);
     }
+    // 6. NVFP4: the gated union kernel. It takes 8 query heads a KV head, so the check runs on that shape.
+    int union_major = 0, union_dev = 0;
+    ck(cudaGetDevice(&union_dev), "device");
+#if defined(BASALT_BACKEND_HIP)
+    {
+        cudaDeviceProp prop{};
+        ck(cudaGetDeviceProperties(&prop, union_dev), "properties");
+        union_major = prop.major;
+    }
+#endif
+    if (fmt == 3 && nq >= 160 && union_major == 11) {
+        namespace q4 = basalt::models::qwen4exp;
+        const int shape_before = q4::shape_index();
+        q4::active_shape_index_ref() = q4::kA3bShape;
+        k::QsaShapes us = s;
+        us.n_head = 16;
+        const int64_t UH = us.n_head, OUT = UH * HD, GUARD = 8 * OUT;
+        std::vector<float> uq((size_t) (nq * OUT)), uqf((size_t) (nq * OUT * 2));
+        for (auto& x : uq) x = nd(rng) * 2.0f;
+        for (auto& x : uqf) x = 3.0f * nd(rng);
+        const float *d_uq = up(uq), *d_uqf = up(uqf);
+        uint16_t *d_g = nullptr, *d_u = nullptr;
+        ck(cudaMalloc(&d_g, (nq * OUT + GUARD) * 2), "malloc");
+        ck(cudaMalloc(&d_u, (nq * OUT + GUARD) * 2), "malloc");
+        void* d_us = nullptr;
+        const uint64_t us_bytes = k::qsa_prompt_union_scratch_bytes(nq);
+        ck(cudaMalloc(&d_us, us_bytes), "malloc");
+        auto gated = [&](int64_t n) {
+            if (!k::qsa_prompt_attn_gated(d_uq, pl, d_ids, d_steps, cap, us, d_uqf, d_g, n, nullptr)) {
+                std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
+                std::exit(2);
+            }
+        };
+        auto unioned = [&](int64_t n) {
+            return k::qsa_prompt_attn_union(d_uq, pl, d_ids, d_steps, cap, us, nullptr, d_uqf, d_u, n, d_us, us_bytes, nullptr);
+        };
+        // one query's gated output in double, [16][256]
+        auto reference = [&](int64_t i) {
+            const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
+            const int32_t* sel = ids.data() + i * cap;
+            std::vector<double> out((size_t) OUT), sco((size_t) w), kv((size_t) (w * HD)), vv((size_t) (w * HD));
+            for (int64_t kvh = 0; kvh < NKV; ++kvh) {
+                for (int64_t c = 0; c < w; ++c) {
+                    const int64_t row = ((int64_t) table[sel[c] / PS] * NKV + kvh) * PS + sel[c] % PS;
+                    for (int64_t d = 0; d < HD; ++d) {
+                        kv[(size_t) (c * HD + d)] = f4v(kf4, row, d);
+                        vv[(size_t) (c * HD + d)] = f4v(vf4, row, d);
+                    }
+                }
+                for (int64_t h = kvh * (UH / NKV); h < (kvh + 1) * (UH / NKV); ++h) {
+                    double qr[256], a[256] = {};
+                    for (int64_t d = 0; d < HD; ++d) qr[d] = uq[(size_t) ((i * UH + h) * HD + d)];
+                    fwht256(qr);
+                    double mx = -1e300, l = 0;
+                    for (int64_t c = 0; c < w; ++c) {
+                        double x = 0;
+                        for (int64_t d = 0; d < HD; ++d) x += qr[d] * kv[(size_t) (c * HD + d)];
+                        sco[(size_t) c] = x / 16.0;
+                        mx = std::max(mx, sco[(size_t) c]);
+                    }
+                    for (int64_t c = 0; c < w; ++c) {
+                        const double p = std::exp(sco[(size_t) c] - mx);
+                        l += p;
+                        for (int64_t d = 0; d < HD; ++d) a[d] += p * vv[(size_t) (c * HD + d)];
+                    }
+                    for (double& x : a) x /= l;
+                    fwht256(a);
+                    for (int64_t d = 0; d < HD; ++d)
+                        out[(size_t) (h * HD + d)] = a[d] / (1.0 + std::exp(-(double) uqf[(size_t) ((i * UH + h) * 2 * HD + HD + d)]));
+                }
+            }
+            return out;
+        };
+        if (unioned(159)) {
+            std::printf("  the union kernel took 159 queries\n");
+            union_ok = false;
+        }
+        for (const int64_t n : {nq, nq - 3, (int64_t) 160}) {
+            if (n < 160) continue;
+            ck(cudaMemset(d_u, 0xA5, (nq * OUT + GUARD) * 2), "memset");
+            gated(n);
+            if (!unioned(n)) {
+                std::printf("  the union kernel refused %lld queries\n", (long long) n);
+                union_ok = false;
+                continue;
+            }
+            std::vector<uint16_t> g((size_t) (n * OUT)), u((size_t) (n * OUT + GUARD)), u2(u.size());
+            ck(cudaMemcpy(g.data(), d_g, g.size() * 2, cudaMemcpyDeviceToHost), "down");
+            ck(cudaMemcpy(u.data(), d_u, u.size() * 2, cudaMemcpyDeviceToHost), "down");
+            (void) unioned(n);
+            ck(cudaMemcpy(u2.data(), d_u, u2.size() * 2, cudaMemcpyDeviceToHost), "down");
+            const bool again = u == u2;
+            bool guard = true, finite = true;
+            for (size_t i = g.size(); i < u.size(); ++i) guard = guard && u[i] == 0xA5A5u;
+            double d_max = 0, d_scale = 0, e_u = 0, e_g = 0, r_scale = 0;
+            for (size_t i = 0; i < g.size(); ++i) {
+                finite = finite && std::isfinite(h2f(u[i])) && std::isfinite(h2f(g[i]));
+                d_max = std::max(d_max, (double) std::fabs(h2f(u[i]) - h2f(g[i])));
+                d_scale = std::max(d_scale, (double) std::fabs(h2f(g[i])));
+            }
+            for (int64_t i = 0; i < n; i = i + 1 < n ? std::min(n - 1, i + std::max<int64_t>(1, n / 12)) : n) {
+                const std::vector<double> r = reference(i);
+                for (int64_t d = 0; d < OUT; ++d) {
+                    r_scale = std::max(r_scale, std::fabs(r[(size_t) d]));
+                    e_u = std::max(e_u, std::fabs(h2f(u[(size_t) (i * OUT + d)]) - r[(size_t) d]));
+                    e_g = std::max(e_g, std::fabs(h2f(g[(size_t) (i * OUT + d)]) - r[(size_t) d]));
+                }
+            }
+            const bool ok = finite && guard && again && e_u <= 1.5e-3 * r_scale && d_max <= 2e-3 * d_scale;
+            union_ok = union_ok && ok;
+            std::printf("nvfp4 union gated, %lld queries: vs FP64 warp kernel %.3g union %.3g (output scale %.3g); union vs warp %.3g; "
+                        "second run %s%s%s -> %s hash 0x%016llx\n", (long long) n, e_g, e_u, r_scale, d_max, again ? "same" : "DIFFERS",
+                        guard ? "" : "; WRITE PAST THE END", finite ? "" : "; NON-FINITE OUTPUT", ok ? "ok" : "FAIL",
+                        (unsigned long long) fnv1a(u.data(), g.size() * 2));
+        }
+        // a tile of eight queries shares one walk over the union of their selections, in an order the eight set together:
+        // a query keeps its bits while its tile does (batches cut at multiples of eight), and its error bound otherwise
+        if (nq >= 176) {
+            (void) unioned(nq);
+            std::vector<uint16_t> full((size_t) (nq * OUT));
+            ck(cudaMemcpy(full.data(), d_u, full.size() * 2, cudaMemcpyDeviceToHost), "down");
+            double scale_u = 0;
+            for (uint16_t b : full) scale_u = std::max(scale_u, (double) std::fabs(h2f(b)));
+            for (const int64_t at : {(int64_t) 8, (int64_t) 3}) {
+                const int64_t m = nq - at;
+                if (!k::qsa_prompt_attn_union(d_uq + at * OUT, pl, d_ids + at * cap, d_steps + at * k::kStepCount, cap, us, nullptr,
+                                              d_uqf + at * OUT * 2, d_u, m, d_us, us_bytes, nullptr)) {
+                    std::printf("  the union kernel refused %lld queries from %lld\n", (long long) m, (long long) at);
+                    union_ok = false;
+                    continue;
+                }
+                std::vector<uint16_t> part((size_t) (m * OUT));
+                ck(cudaMemcpy(part.data(), d_u, part.size() * 2, cudaMemcpyDeviceToHost), "down");
+                double d_part = 0;
+                size_t n_part = 0;
+                for (size_t i = 0; i < part.size(); ++i) {
+                    const uint16_t was = full[i + (size_t) (at * OUT)];
+                    n_part += part[i] != was;
+                    d_part = std::max(d_part, (double) std::fabs(h2f(part[i]) - h2f(was)));
+                }
+                const bool ok = at % 8 == 0 ? n_part == 0 : d_part <= 2e-3 * scale_u;
+                union_ok = union_ok && ok;
+                std::printf("nvfp4 union gated, batch cut at query %lld (%s tiles): %.2f%% of values differ, by at most %.3g -> %s\n",
+                            (long long) at, at % 8 == 0 ? "the same" : "other", 100.0 * (double) n_part / (double) part.size(), d_part,
+                            ok ? "ok" : "FAIL");
+            }
+        }
+        cudaEvent_t u0, u1;
+        cudaEventCreate(&u0);
+        cudaEventCreate(&u1);
+        float t_g = 0.0f, t_u = 0.0f;
+        for (int r = 0; r < reps; ++r)   // interleaved, as above
+            for (float* t : {&t_g, &t_u}) {
+                cudaEventRecord(u0);
+                if (t == &t_g) gated(nq);
+                else (void) unioned(nq);
+                cudaEventRecord(u1);
+                ck(cudaEventSynchronize(u1), "time");
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, u0, u1);
+                *t += ms;
+            }
+        std::printf("nvfp4 union gated: warp kernel %.3f ms, union %.3f ms per chunk\n", t_g / (float) reps, t_u / (float) reps);
+        cudaEventDestroy(u0);
+        cudaEventDestroy(u1);
+        cudaFree((void*) d_uq); cudaFree((void*) d_uqf); cudaFree(d_g); cudaFree(d_u); cudaFree(d_us);
+        q4::active_shape_index_ref() = shape_before;
+    }
     const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
@@ -456,6 +641,12 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
+    if (argc > 4 && std::strcmp(argv[4], "--nvfp4") == 0) {
+        fails += run(3, ctx, nq, reps);
+        fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
+        std::printf("FAILURES: %d\n", fails);
+        return fails;
+    }
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
