@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    StqMat stq_q, stq_k, stq_v, stq_o, stq_gate, stq_up, stq_down, stq_conv_a, stq_conv_f;   ///< in their place where the pack has STQ_PAIR1
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -40,6 +42,7 @@ struct DraftLayer {
 struct DraftWeights {
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    StqMat stq_fc[kTaps], stq_sel_h;                      ///< in place of fc and sel_h where the pack has STQ_PAIR1
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
@@ -139,14 +142,15 @@ inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     return sh;
 }
 
-// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released against
-// bf16 rows, the convolutions' BF16 kernel projections likewise.
+// The drafter's products (spec/dflash2_block.hpp's Ops) against bf16 rows: the NVFP4 projections as released and the
+// convolutions' BF16 kernel projections on the window gemm, STQ_PAIR1 ones on the dense STQ decode kernels.
 struct DraftOps {
     const DraftWeights& w;
     const Geometry& g;
     void* abuf;                 // the products' bf16 rows
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
+    const StqDecodeScratch& stq;
     cudaStream_t s;
 
     spec::dflash2::LayerVecs layer(int l) const {
@@ -162,38 +166,69 @@ struct DraftOps {
         kernels::wgemm::pack(x, cols, cols, R, abuf, s);
         return abuf;
     }
-    const void* act(spec::dflash2::Kind, int, const float* x, int cols, int R) { return act_of(x, cols, R); }
+    // an all-STQ MLP is one call, made when its down product is due: the gate's input rows stay in abuf until then
+    bool mlp_fused(int l) const {
+        const DraftLayer& L = w.layers[(size_t) l];
+        return L.stq_gate.blob && L.stq_up.blob && L.stq_down.blob;
+    }
+    const void* act(spec::dflash2::Kind k, int l, const float* x, int cols, int R) {
+        return k == spec::dflash2::Kind::Down && mlp_fused(l) ? abuf : act_of(x, cols, R);
+    }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    struct Product {
+        const Mat& m;
+        const StqMat& q;   // in place of m when it has a blob
+        float* y;
+    };
+    void project(std::initializer_list<Product> ps, const void* a, int R) {
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.n = 0;
+        for (const Product& p : ps) {
+            if (p.q.blob) {
+                stq_dense_gemm(dense_of(p.q), a, true, p.y, p.q.rows, R, stq, s);
+            } else {
+                c.K = p.m.K;
+                c.m[c.n++] = mat(p.m, p.y, p.m.rows);
+            }
+        }
+        if (c.n > 0) run(c, a, R);
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
-            const int64_t dyn = 4 * (int64_t) g.n_embd / w.g.conv_group;
-            c.fmt = kernels::wgemm::Format::Bf16;
-            c.K = g.n_embd;
-            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
-        } else {
-            const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
-            c.K = m.K;
-            c.m[0] = mat(m, y, m.rows);
+        if (k == spec::dflash2::Kind::O) return project({{L.o, L.stq_o, y}}, a, R);
+        if (k == spec::dflash2::Kind::Down) {
+            if (!mlp_fused(l)) return project({{L.down, L.stq_down, y}}, a, R);
+            stq_dense_mlp(dense_of(L.stq_gate), dense_of(L.stq_up), dense_of(L.stq_down), a, true, y, L.stq_down.rows, R, stq, s);
+            return;
         }
+        const bool attn = k == spec::dflash2::Kind::ConvA;
+        bf16_or_stq(attn ? L.conv_a : L.conv_f, attn ? L.stq_conv_a : L.stq_conv_f, 4 * (int64_t) g.n_embd / w.g.conv_group, a, y, R);
+    }
+    /// y [R][rows] = a times the BF16 matrix m [rows][n_embd], or the STQ_PAIR1 one in its place.
+    void bf16_or_stq(const uint16_t* m, const StqMat& q, int64_t rows, const void* a, float* y, int R) {
+        if (q.blob) {
+            stq_dense_gemm(dense_of(q), a, true, y, rows, R, stq, s);
+            return;
+        }
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Bf16;
+        c.K = g.n_embd;
+        c.m[0] = {(const uint8_t*) m, rows, nullptr, y, rows};
         run(c, a, R);
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = g.n_embd;
-        c.m[0] = mat(L.q, q, L.q.rows);
-        c.m[1] = mat(L.k, k, L.k.rows);
-        c.m[2] = mat(L.v, v, L.v.rows);
-        c.n = 3;
-        run(c, a, R);
+        project({{L.q, L.stq_q, q}, {L.k, L.stq_k, k}, {L.v, L.stq_v, v}}, a, R);
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (mlp_fused(l)) return;
+        if (L.stq_gate.blob) {   // (and up: load_drafter)
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, nullptr, h, R, stq, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -205,13 +240,7 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = g.n_embd;
-        c.m[0] = mat(L.k, k, L.k.rows);
-        c.m[1] = mat(L.v, v, L.v.rows);
-        c.n = 2;
-        run(c, a, n);
+        project({{L.k, L.stq_k, k}, {L.v, L.stq_v, v}}, a, n);
     }
 };
 

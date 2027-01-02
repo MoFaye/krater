@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     {
         mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+        if (mg::open_pack(pack, pk, perr)) is_stq = pk.stq_trunk;
     }
     model::LoadRequest req;
     req.paths = {pack};

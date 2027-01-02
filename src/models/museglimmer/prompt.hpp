@@ -24,14 +24,16 @@ class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+struct StqMat;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
-    /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch when `has_stq`).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false);
+    /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
+    /// for an STQ_PAIR1 model or drafter).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool stq_trunk = false, bool stq_draft = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -69,13 +71,15 @@ public:
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
-    /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
-    void project_tap(int j, int rows, cudaStream_t st);
+    /// Project tap j's rows (fp32 `x` for an STQ_PAIR1 block, else packed in dact_) and add them to the tap sum, in layer order.
+    void project_tap(int j, int rows, cudaStream_t st, const float* x = nullptr);
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, bool force_blas = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool stq_trunk = false, bool stq_draft = false, bool force_blas = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
+    /// [drafter] The same with `w` STQ_PAIR1, `act` bf16 or fp32 rows. Only at a layer's end: its scratch is the attention's.
+    void product(const StqMat& w, float* y, int64_t ld, const void* act, bool act_bf16, int rows, cudaStream_t st);
 
     /// gfx11: the products take FP16 activations (kernels/prompt_g11.cu), in buffers that are dead at the time.
     bool mx_ = false;
@@ -93,7 +97,7 @@ private:
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
-    StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
+    StqPromptScratch stq_;                                      // dense STQ prompt scratch (with STQ_PAIR1 weights)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t

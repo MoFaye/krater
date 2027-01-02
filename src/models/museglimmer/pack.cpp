@@ -152,6 +152,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             }
             r.rate_n = n;
             p.has_stq = true;
+            (name.starts_with("dflash.") ? p.stq_draft : p.stq_trunk) = true;
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));

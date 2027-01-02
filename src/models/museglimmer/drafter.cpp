@@ -11,22 +11,28 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
+// A tap's rows (bf16 in `act`; an STQ_PAIR1 block reads them as they are) through its block of the feature projection,
+// added into `dacc` (tap 0 writes it).
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
-    wg::pack(x, E, E, rows, act, s);
-    wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
-    c.K = E;
-    c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
-    wg::gemm(c, act, rows, ws, s);
+              const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s) {
+    float* y = j == 0 ? dacc : tmp;
+    if (w.stq_fc[j].blob) {
+        stq_dense_gemm(dense_of(w.stq_fc[j]), x, false, y, E, rows, stq, s);
+    } else {
+        wg::pack(x, E, E, rows, act, s);
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, y, E};
+        wg::gemm(c, act, rows, ws, s);
+    }
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s) {
+    DraftOps ops{w, g, act, nullptr, ws, stq, s};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
@@ -37,7 +43,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, x_->stq, stream_);
 }
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
@@ -45,6 +51,7 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
+    if (!main_ && m_->drafter().stq_fc[j].blob) return project_tap(j, rows, st, x);
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
@@ -64,10 +71,13 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     project_tap(j, rows, st);
 }
 
-void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
+void PromptPath::project_tap(int j, int rows, cudaStream_t st, const float* x) {
     const int E = m_->geo().n_embd;
+    const DraftWeights& w = m_->drafter();
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
+    float* y = j == 0 ? dacc_ : mlp_;
+    if (w.stq_fc[j].blob) product(w.stq_fc[j], y, E, x ? (const void*) x : dact_, !x, rows, st);
+    else product(w.fc[j], y, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
@@ -85,8 +95,13 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
             return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
         }
         void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+            const DraftLayer& L = w.layers[(size_t) l];
+            one(L.k, L.stq_k, k, a, n);
+            one(L.v, L.stq_v, v, a, n);
+        }
+        void one(const Mat& m, const StqMat& q, float* y, const void* a, int n) {
+            if (q.blob) p.product(q, y, kd, a, true, n, s);
+            else p.product(m, y, kd, a, n, s);
         }
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
@@ -102,7 +117,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, x_->stq, s);
 }
 
 void Session::draft_reset(int64_t pos) {

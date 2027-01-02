@@ -72,6 +72,8 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool stq_trunk = false;          ///< one of them is the model's
+    bool stq_draft = false;          ///< one of them is the drafter's (`dflash.*`)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

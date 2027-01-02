@@ -16,6 +16,7 @@
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -113,6 +114,8 @@ private:
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
+    /// The STQ_PAIR1 tensor `name` [rows][K] as `stq`, read to `dev` (its bytes there).
+    bool stq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev, StqMat& stq, std::string& err);
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
@@ -171,7 +174,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool stq_trunk = false, bool stq_draft = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -194,9 +197,15 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool stq_trunk = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+/// The drafter's STQ_PAIR1 tensors in one allocation, each at a 4 KiB offset (an allocation of its own rounds up to 2 MiB).
+struct DraftSlab {
+    std::map<std::string, uint64_t> at;
+    uint64_t bytes = 0;
+};
+DraftSlab draft_slab(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets);
 

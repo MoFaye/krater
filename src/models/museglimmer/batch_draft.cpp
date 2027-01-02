@@ -86,7 +86,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, sh.stq, s};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -106,11 +106,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
             // logprobs read them in place, their first n_vocab of each row
-            wg::Call cs;
-            cs.fmt = wg::Format::Bf16;
-            cs.K = E;
-            cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
-            wg::gemm(cs, d.act, Rh, sh.ws, s);
+            ops.bf16_or_stq(w.sel_h, w.stq_sel_h, dg.rank, d.act, d.sel, Rh);
         }
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
             Session& x = *ss[act[a0 + (size_t) k]];
@@ -167,7 +163,7 @@ void Session::batch_commit(const model::BatchView& v) {
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, sh_->stq, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
     ps.n = v.n;

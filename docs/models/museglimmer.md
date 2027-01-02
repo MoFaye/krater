@@ -13,6 +13,7 @@ Download a pack; Caldera has no converter for this model's checkpoint. What the 
 | --- | ---: | ---: | ---: |
 | `Muse-Glimmer-1.5-30B-NVFP4.basalt` | 17.98 GiB | 15.6 GiB | 13.9 GiB |
 | `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` | 15.32 GiB | 13.0 GiB | 11.2 GiB |
+| `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00-STQDrafter.basalt` | 14.47 GiB | 12.1 GiB | 11.2 GiB |
 | `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | 13.86 GiB | 11.5 GiB | 9.8 GiB |
 | `Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt` | 12.39 GiB | 10.0 GiB | 8.3 GiB |
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 10.93 GiB | 8.6 GiB | 6.8 GiB |
@@ -24,8 +25,8 @@ tensors' sizes: everything in the file but the token embedding and the vision to
 reserve come on top ([memory](#memory)).
 
 - **Which pack:** the NVFP4 pack is for a 24 GB card, the 3.00bpw and smaller STQ packs for 16 GB. The 3.50bpw pack sits between them.
-- **Not loaded:** the STQ files whose name ends in `-STQDrafter` (their drafter is trellis-coded too, and the engine reads only an
-  NVFP4 drafter), and 8-bit (MXFP8) packs.
+- **`-STQDrafter` files:** each STQ pack also comes with its drafter trellis-coded, which takes 0.87 GiB less on the card.
+- **Not loaded:** 8-bit (MXFP8) packs.
 
 ```sh
 basalt serve Muse-Glimmer-1.5-30B-NVFP4.basalt --max-context 65536 --vision dynamic
@@ -95,7 +96,7 @@ conversation of `--max-context`.
 
 Every pack above holds Meta's five-layer DFlash 2 drafter. It reads the outputs of layers 1, 13, 25, 37 and 49 and drafts 15 tokens in
 one pass; the model checks each one. `--spec` takes 0 to 16 and defaults to 16. `--spec 0` turns drafting off and leaves the
-drafter's 1.74 GiB off the card.
+drafter's 1.74 GiB (0.87 GiB in an `-STQDrafter` file) off the card.
 
 Prompt lookup fills a window from repeated text while the drafter is on. This model does not take `--suffix-draft`, so its length
 stays at the default.

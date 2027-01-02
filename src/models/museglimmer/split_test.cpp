@@ -3,6 +3,7 @@
 // reserve and margin, the cut model::split_cut takes from them, and which card runs a layer.
 #include "models/museglimmer/split.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "models/museglimmer/model.hpp"
@@ -64,10 +65,35 @@ int main() {
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
 
+    // An STQ_PAIR1 drafter: its matrices share one allocation, the rest keep their own.
+    {
+        Pack pd;
+        const auto add = [&](const char* name, int type, int64_t rows, int64_t K, uint64_t bytes) {
+            TensorRef t;
+            t.name = name, t.type = type, t.shape = {(uint64_t) K, (uint64_t) rows}, t.bytes = bytes;
+            pd.tensors.emplace(name, t);
+        };
+        const uint64_t fc = stq_pair_blob_bytes(256, 256, 44), conv = stq_pair_blob_bytes(128, 256, 24), pred = 1000 * 128 * 2;
+        add("blk.0.ffn_up.weight", 202, 256, 256, fc);
+        add("dflash.fc.0.weight", 202, 256, 256, fc);
+        add("dflash.blk.0.attn_conv.weight", 192, 128, 256, conv);
+        add("dflash.selector.pred", /*BF16*/ 30, 1000, 128, pred);
+        const DraftSlab slab = draft_slab(pd);
+        check(slab.at.size() == 2 && slab.at.contains("dflash.fc.0.weight") && slab.at.contains("dflash.blk.0.attn_conv.weight"),
+              "the slab holds the drafter's STQ_PAIR1 matrices and no other tensor");
+        bool apart = true;
+        for (const auto& [n1, o1] : slab.at) {
+            apart = apart && o1 % 4096 == 0 && o1 + pd.find(n1)->bytes <= slab.bytes;
+            for (const auto& [n2, o2] : slab.at) apart = apart && (o1 >= o2 || o1 + pd.find(n1)->bytes <= o2);
+        }
+        check(apart, "its matrices are page aligned, apart and inside it");
+        check(drafter_card_bytes(pd) == basalt::core::cuda_malloc_bytes(slab.bytes) + basalt::core::cuda_malloc_bytes(pred), "the drafter's bytes are the slab's and the rest's");
+    }
+
     // STQ dense split & scratch sizing checks (CPU only).
     {
         Pack ps;
-        ps.has_stq = true;
+        ps.has_stq = ps.stq_trunk = true;
         ps.geo.n_layers = 4;
         ps.geo.n_embd = 6656;
         ps.geo.n_ff = 19968;

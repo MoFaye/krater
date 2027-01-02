@@ -36,7 +36,7 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, bool force_blas) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool stq_trunk, bool stq_draft, bool force_blas) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -51,11 +51,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     // The FP4 inputs; the FP16 ones (mx_) live in tmp_ and the attention's buffers. A split keeps to FP4 and never gets here with both.
-    if (!prompt_g11_here() || has_stq) {
+    if (!prompt_g11_here() || stq_trunk) {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     }
-    if (has_stq) {
+    if (stq_trunk) {
         const int64_t max_e = (int64_t) std::max(E, qd);
         const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
         const size_t hi_in_all = 2u * hi_in_one;
@@ -76,6 +76,14 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
         }
+    } else if (use_draft && stq_draft) {
+        // the drafter's products run one matrix at a time at a layer's end, when qp_, qg_ and att_ are all dead
+        stq_ = StqPromptScratch{};
+        stq_.max_rows = (int) C;
+        stq_.max_e = (int64_t) E;
+        stq_.hi_in = reinterpret_cast<uint16_t*>(qp_);
+        stq_.attn_pool_bytes = stq_.mlp_pool_bytes = attn_pool_bytes;
+        stq_.inv_in = c.take<float>(C * (E / 128));
     } else {
         stq_ = StqPromptScratch{};
     }
@@ -95,10 +103,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool stq_trunk, bool stq_draft) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq);
+    p.layout(c, g, drafter, stq_trunk, stq_draft);
     return c.at;
 }
 
@@ -160,7 +168,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
-    mx_ = prompt_g11_here() && !m.pack().has_stq;
+    mx_ = prompt_g11_here() && !m.pack().stq_trunk;
     if (mx_ && m.cut().split()) {
         err = "a split over several cards needs BASALT_GLIMMER_PROMPT=0";
         return false;
@@ -207,9 +215,10 @@ void PromptPath::park() {
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
     const bool use_draft = m_->has_drafter();
-    const bool has_stq = m_->pack().has_stq;
+    const Pack& pack = m_->pack();
+    const bool stq_draft = pack.stq_draft && !main_bits_;   // a later card's taps run on the main one
     Carve c;
-    layout(c, m_->geo(), use_draft, has_stq, need_blas_);
+    layout(c, m_->geo(), use_draft, pack.stq_trunk, stq_draft, need_blas_);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -217,7 +226,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, need_blas_);
+    layout(c, m_->geo(), use_draft, pack.stq_trunk, stq_draft, need_blas_);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -279,13 +288,19 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
 }
 
+void PromptPath::product(const StqMat& w, float* y, int64_t ld, const void* act, bool act_bf16, int rows, cudaStream_t st) {
+    StqPromptScratch sc = stq_;
+    sc.attn_pool_bytes = sc.mlp_pool_bytes;
+    stq_prompt_gemm(dense_of(w), act, act_bf16, y, ld, rows, sc, st);
+}
+
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    bk::PdlScope pdl(m.pack().has_stq, true);
+    bk::PdlScope pdl(m.pack().stq_trunk, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
         if (mx_) prompt_g11_f16(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, f_attn_[(size_t) l], reinterpret_cast<uint16_t*>(tmp_), st);

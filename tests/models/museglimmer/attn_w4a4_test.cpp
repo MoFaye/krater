@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     {   // an STQ pack has no NVFP4 attention planes for these products to read
         models::museglimmer::Pack p;
         std::string err;
-        if (models::museglimmer::open_pack(pack, p, err) && p.has_stq) {
+        if (models::museglimmer::open_pack(pack, p, err) && p.stq_trunk) {
             std::printf("skip: the pack's attention is STQ_PAIR1, not NVFP4\n");
             return 77;
         }

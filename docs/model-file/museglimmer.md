@@ -37,6 +37,9 @@ tower keep the formats above.
 - **Sections:** the trellis tensors are in `stq`, under the same names, with their layout in `stq.layout`. `meta.stq` names the format,
   and the engine refuses a pack whose codebook is not the one it was built with.
 - **Shapes:** rows and columns are multiples of 128.
+- **Drafter:** in the files ending in `-STQDrafter`, the drafter's projections, its convolutions' kernel projections and the selector's
+  `hidden` matrix are `STQ_PAIR1` too. Each may be STQ or the format above on its own, but a layer's `ffn_gate` and `ffn_up` must share
+  one of the two.
 - **Mixing:** any of the five projections may be STQ or NVFP4, but the three of one layer's MLP must share one of the two.
 
 The published STQ packs replace all 260 projections (52 layers of five). Two of them, read from the files:
@@ -48,8 +51,6 @@ The published STQ packs replace all 260 projections (52 layers of five). Two of 
 
 ## What the engine refuses
 
-- A drafter stored as STQ (the published files ending in `-STQDrafter`): the error names the first drafter tensor that is not
-  `NVFP4_PLANES`.
 - Text projections in MXFP8 (8-bit packs).
 
 ## Verify an STQ pack
