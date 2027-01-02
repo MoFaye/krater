@@ -1163,6 +1163,77 @@ __global__ __launch_bounds__(256, 3) void fp8_a8_gemm_wmma_gfx11_128_kernel(
 #endif
 }
 
+static bool fp8_hc_ahead(const Fp8A8Gemm& g) {
+    return fp8_is_gfx11() && g.rows % 64 == 0 && g.k % 128 == 0 && g.tokens <= 2048;
+}
+
+// 64x64 FP8 WMMA tile for short/medium prompts: keeps 4 K-steps of global loads in flight
+// in a register ring while computing the current K-step, hiding memory latency when grid
+// occupancy is low.
+__global__ __launch_bounds__(128) void fp8_hc_ahead_kernel(const uint8_t* __restrict__ x, const float* __restrict__ xs,
+                                                           const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
+                                                           int rows, int k, int tokens, float* __restrict__ y) {
+#if defined(BASALT_HIP_GFX11)
+    using f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    constexpr int A = 4;
+    alignas(16) __shared__ _Float16 sa[64][40];
+    alignas(16) __shared__ _Float16 sw[64][40];
+    const int tid = (int) threadIdx.x, wave = tid >> 5, lane = tid & 31, l = lane & 15, half = lane >> 4;
+    const int wm = wave >> 1, wn = wave & 1, lr = tid >> 1, lc = (tid & 1) * 16;
+    const int m0 = (int) blockIdx.y * 64, n0 = (int) blockIdx.x * 64;
+    const uint8_t* px = x + (int64_t) min(m0 + lr, tokens - 1) * k + lc;
+    const uint8_t* pw = w + (int64_t) (n0 + lr) * k + lc;
+    uint4 vx[A], vw[A];
+#pragma unroll
+    for (int q = 0; q < A; ++q) {
+        vx[q] = *reinterpret_cast<const uint4*>(px + q * 32);
+        vw[q] = *reinterpret_cast<const uint4*>(pw + q * 32);
+    }
+    fp8_v8f32 acc[2][2] = {};
+#pragma unroll 1
+    for (int kb = 0; kb < k; kb += 32 * A) {
+        const bool more = kb + 32 * A < k;
+#pragma unroll
+        for (int q = 0; q < A; ++q) {
+            gfx11::unpack_e4m3(vx[q], reinterpret_cast<uint16_t*>(&sa[lr][lc]));
+            gfx11::unpack_e4m3(vw[q], reinterpret_cast<uint16_t*>(&sw[lr][lc]));
+            lds_barrier_fp8_gfx11();
+            if (more) {
+                vx[q] = *reinterpret_cast<const uint4*>(px + (A + q) * 32);
+                vw[q] = *reinterpret_cast<const uint4*>(pw + (A + q) * 32);
+            }
+#pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                const auto b0 = *reinterpret_cast<const f16x16*>(&sw[wn * 32 + l][ks]);
+                const auto b1 = *reinterpret_cast<const f16x16*>(&sw[wn * 32 + 16 + l][ks]);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const auto a = *reinterpret_cast<const f16x16*>(&sa[wm * 32 + mi * 16 + l][ks]);
+                    acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[mi][0]);
+                    acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[mi][1]);
+                }
+                asm volatile("" : "+v"(acc[0][0]), "+v"(acc[0][1]), "+v"(acc[1][0]), "+v"(acc[1][1]) : : "memory");
+            }
+            lds_barrier_fp8_gfx11();
+        }
+        px += 32 * A;
+        pw += 32 * A;
+    }
+#pragma unroll
+    for (int nj = 0; nj < 2; ++nj) {
+        const int r = n0 + wn * 32 + nj * 16 + l;
+        const float sr = f32_from_bf16(ws[r]);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t = m0 + wm * 32 + mi * 16 + half + 2 * i;
+                if (t < tokens) y[(int64_t) t * rows + r] = acc[mi][nj][i] * xs[t] * sr;
+            }
+    }
+#endif
+}
+
 void check_hip(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 32 != 0 || g.rows <= 0) {
@@ -1213,6 +1284,10 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
+    } else if (fp8_hc_ahead(g)) {
+        const dim3 grid(g.rows / 64, (g.tokens + 63) / 64);
+        fp8_hc_ahead_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+            g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y);
     } else if (fp8_is_gfx11() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx11_128_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(

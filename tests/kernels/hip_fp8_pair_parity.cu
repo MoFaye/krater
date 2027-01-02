@@ -5,6 +5,7 @@
 #include "basalt/kernels/fp8_gfx11.cuh"
 #include "basalt/kernels/fp8_gemm.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -102,10 +103,12 @@ void check_tiles() {
     run(0, 4096);
     run(4096, tokens - 4096);
     check(hipMemcpy(expected.data(), y, bytes, hipMemcpyDeviceToHost));
+    std::vector<uint32_t> reference;
     for (int n : {8192, tokens}) {
         check(hipMemcpy(y, actual.data(), bytes, hipMemcpyHostToDevice));
         run(0, n);
         check(hipMemcpy(actual.data(), y, bytes, hipMemcpyDeviceToHost));
+        if (reference.empty()) reference = actual;
         for (size_t i = 0; i < actual.size(); ++i) {
             const auto ref = i < (size_t) n * rows ? expected[i] : guard;
             if (actual[i] != ref || (i < (size_t) n * rows && (actual[i] & 0x7f800000u) == 0x7f800000u)) {
@@ -115,11 +118,23 @@ void check_tiles() {
             actual[i] = guard;
         }
     }
+    for (int n : {32, 344, 345, 703, 704, 1100, 2047, 2048, 4095}) {
+        std::fill(actual.begin(), actual.end(), guard);
+        check(hipMemcpy(y, actual.data(), bytes, hipMemcpyHostToDevice));
+        run(0, n);
+        check(hipMemcpy(actual.data(), y, bytes, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (actual[i] != (i < (size_t) n * rows ? reference[i] : guard)) {
+                std::fprintf(stderr, "%d tokens, index %zu differs from the long tile\n", n, i);
+                std::exit(1);
+            }
+        }
+    }
     check(hipFree(y));
     check(hipFree(sw));
     check(hipFree(sx));
     check(hipFree(x));
-    std::puts("HC down matches the small tiles at 8192 and 8193 tokens, guards intact");
+    std::puts("HC down matches the small tiles at 32..8193 tokens, guards intact");
 }
 }  // namespace
 
