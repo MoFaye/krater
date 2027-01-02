@@ -1,6 +1,9 @@
 // tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end) and the decode
 // attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
 // the same bits, at window widths and at a prompt chunk's rows.
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/gfx11_wmma.hpp"
+#endif
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -8,9 +11,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -106,6 +111,48 @@ __global__ void ref_merge(const float* scratch, const int32_t* pos, const float*
         const float gt = gate[(size_t) r * ld_gate + (size_t) head * hd + d];
         act[((size_t) r * n_head + head) * hd + d] = basalt::kernels::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
     }
+}
+
+// the same over the slices attn_g11.cu leaves: `n` places a row, a slice 2^lg keys on a grid of positions. A window's slices
+// go round the places; the sums run in the order of the keys.
+__global__ void ref_merge_g11(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
+                              int n, uint16_t* act) {
+    __shared__ float wt[kChunks];
+    __shared__ float inv_l;
+    constexpr int hd = mg::kHeadDim;
+    const int r = blockIdx.x / n_head, head = blockIdx.x % n_head, rows = (int) gridDim.x / n_head;
+    const int p = pos[r], lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0;
+    int lg = 7;
+    while (window == 0 && (p >> lg) >= kChunks) ++lg;
+    const int s0 = lo >> lg, slices = (p >> lg) - s0 + 1;
+    const float* part = scratch + ((size_t) r * n_head + head) * n * hd;
+    const float* ml = scratch + (size_t) rows * n_head * n * hd + ((size_t) r * n_head + head) * n * 2;
+    if (threadIdx.x == 0) {
+        float M = -INFINITY;
+        for (int c = 0; c < slices; ++c) M = fmaxf(M, ml[2 * ((s0 + c) % n)]);
+        float L = 0.f;
+        for (int c = 0; c < slices; ++c) {
+            wt[c] = expf(ml[2 * ((s0 + c) % n)] - M);
+            L += ml[2 * ((s0 + c) % n) + 1] * wt[c];
+        }
+        inv_l = 1.0f / L;
+    }
+    __syncthreads();
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float A = 0.f;
+        for (int c = 0; c < slices; ++c) A += part[(size_t) ((s0 + c) % n) * hd + d] * wt[c];
+        const float gt = gate[(size_t) r * ld_gate + (size_t) head * hd + d];
+        act[((size_t) r * n_head + head) * hd + d] = basalt::kernels::bf16_from_f32(A * inv_l * (1.0f / (1.0f + expf(-gt))));
+    }
+}
+// whether attn_decode runs attn_g11.cu for this test's shape
+bool g11_slices() {
+#if defined(BASALT_BACKEND_HIP)
+    const char* off = std::getenv("BASALT_GLIMMER_ATTN");
+    return !(off && off[0] == '0') && basalt::gpu::has_gfx11_wmma();
+#else
+    return false;
+#endif
 }
 
 int fails = 0;
@@ -221,7 +268,12 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     a.max_keys = window > 0 ? window : cap;
     a.scratch = scr, a.act = ab;
     mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
+    if (g11_slices()) {
+        const int n = window > 0 ? (window >> 7) + 2 : std::min(kChunks, (cap - 1) / 128 + 1);
+        ref_merge_g11<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, n, aa);
+    } else {
+        ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
+    }
     char what[64];
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);

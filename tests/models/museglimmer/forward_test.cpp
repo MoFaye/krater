@@ -8,6 +8,7 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,9 +56,13 @@ int main(int argc, char** argv) {
         const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
+        // the chunk's tap sum (FP32), its BF16 image and the context positions; without a scaled BF16 product of our own also the
+        // matrices' BF16 image and the BLAS workspace (32 MiB)
+        const uint64_t E = g.n_embd, C = mg::kChunk;
+        const uint64_t taps = C * E * 6 + C * 12 + (mg::bf16_gemm_scaled_supported() ? 0 : E * E * 2 + (32ull << 20));
+        check(pp_off < pp_on && pp_on - pp_off >= taps && pp_on - pp_off < taps + (1ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+        check(att_off < att_on && att_on - att_off > pp_on - pp_off,
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
