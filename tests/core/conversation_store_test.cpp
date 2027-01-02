@@ -31,6 +31,7 @@
 #include <mutex>
 #include <new>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -2033,6 +2034,50 @@ int main() {
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
     basalt::platform::remove_file(dir);
+    {   // The ids a prompt is respelled against: stored conversations without pictures, and every checkpoint before the
+        // first picture, also of a conversation that got a picture later; from the index a restart reads too.
+        const std::string dir_r = dir + "-respell";
+        std::string err;
+        const auto ids_of = [](int salt) {
+            std::vector<int32_t> v(10000);
+            for (size_t i = 0; i < v.size(); ++i) v[i] = (int32_t) (i * 31 + (size_t) salt);
+            return v;
+        };
+        const std::vector<int32_t> text_ids = ids_of(1), pictured_ids = ids_of(2);
+        const std::vector<ConversationImageKey> picture = {ConversationImageKey{3000, 9}};
+        SavedConversation pictured = image(pictured_ids, {1000, 5000});
+        pictured.live.imgs = picture;
+        pictured.checkpoints[1].imgs = picture;   // the first one was taken before the picture
+        const auto start = [](const std::vector<int32_t>& v, size_t n) {
+            return std::vector<int32_t>(v.begin(), v.begin() + (std::ptrdiff_t) n);
+        };
+        const std::vector<std::vector<int32_t>> none, want_live = {text_ids};
+        const std::vector<std::vector<int32_t>> want_cut = {start(text_ids, 1000), start(text_ids, 5000), start(pictured_ids, 1000)};
+        for (const bool reopened : {false, true}) {
+            Store st;
+            CHECK(st.open(dir_r, id, 1ull << 30, err));
+            if (!reopened) {
+                CHECK(st.put(image(text_ids, {1000, 5000}), 1ull << 30));
+                CHECK(st.put(SavedConversation(pictured), 1ull << 30));
+                st.flush();
+            }
+            const auto live = [&](bool cvec) {
+                std::vector<std::vector<int32_t>> v;
+                st.each_live_ids(cvec, [&](const std::vector<int32_t>& ids) { v.push_back(ids); });
+                return v;
+            };
+            const auto cut = [&](bool cvec) {
+                std::vector<std::vector<int32_t>> v;
+                st.each_checkpoint_ids(cvec, [&](std::span<const int32_t> ids) { v.emplace_back(ids.begin(), ids.end()); });
+                std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a[0] != b[0] ? a[0] < b[0] : a.size() < b.size(); });
+                return v;
+            };
+            CHECK(live(true) == want_live);
+            CHECK(cut(true) == want_cut);
+            CHECK(live(false) == none && cut(false) == none);   // the other control-vector state
+        }
+        remove_dir(dir_r);
+    }
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

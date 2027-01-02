@@ -331,11 +331,12 @@ class Service:
                             "cost_output_per_million": "cost_out",
                             "cost_cache_write_per_million": "cost_cache_write",
                             "cost_cache_hit_per_million": "cost_cache_hit"}
+            from serve.totals import _finite_number
             for field, cli_name in field_to_cli.items():
                 if cli_name in cli_set:
                     continue
                 file_val = saved.get(field)
-                if file_val is not None and isinstance(file_val, (int, float)):
+                if _finite_number(file_val):
                     setattr(self, field, float(file_val))
 
     def _save_totals(self) -> None:
@@ -1941,7 +1942,8 @@ class Service:
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding). A text prompt the
                         # engine may clip learns its cap, and so its budget, from the engine's count (below).
-                        if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
+                        if thinking and not budget_ready and not (
+                                isinstance(ids, PromptText) and ids.may_clip(max_new, self.engine.max_context)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
