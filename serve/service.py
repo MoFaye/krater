@@ -331,11 +331,12 @@ class Service:
                             "cost_output_per_million": "cost_out",
                             "cost_cache_write_per_million": "cost_cache_write",
                             "cost_cache_hit_per_million": "cost_cache_hit"}
+            from serve.totals import _finite_number
             for field, cli_name in field_to_cli.items():
                 if cli_name in cli_set:
                     continue
                 file_val = saved.get(field)
-                if file_val is not None and isinstance(file_val, (int, float)):
+                if _finite_number(file_val):
                     setattr(self, field, float(file_val))
 
     def _save_totals(self) -> None:
