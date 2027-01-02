@@ -109,11 +109,11 @@ activations, at about twice the prompt-read speed.
 ### Two-token hyper-connection reads on gfx11
 
 The two-token FP8 up projection rounds each gated product before adding the four streams. On an RX 7900 XTX
-(gfx1100), this removed all 12 differences in `hc_fp8_mix_parity` across widths 1–8 compared with `bd9399c`.
+(gfx1100), this removed all 12 differences in `hc_fp8_mix_parity` across widths 1 to 8 compared with `bd9399c`.
 Only the two-token mixed outputs changed in the reference test, by at most 1.20e-7 in absolute value.
 
 The [quality suite](quality-suite.md) smoke sample covered 21 conversations and 13,288 assistant rows against the
-Qwen4-35B-A3B BF16 reference. Both runs used the Krater NVFP4 pack with all 10,240 expert slots in VRAM, NVFP4 KV,
+Qwen4-35B-A3B BF16 reference. Both runs used the Qwen4-35B-A3B NVFP4 pack with all 10,240 expert slots in VRAM, NVFP4 KV,
 a 5,120-token context and teacher-forced windows of two (`--ppl-t 2 --smoke`). Errors use 2,000 conversation
 bootstrap resamples.
 
